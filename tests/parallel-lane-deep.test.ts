@@ -10,6 +10,9 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+// Both first plans with an intent proposal and later task-only revisions.
+const isPlanningRequest = (text: string) => text.includes('Return only JSON {"tasks":[...]')
+
 const reply = (message: any, finish_reason?: string) => {
   const msg = typeof message === 'string'
     ? { content: message }
@@ -45,6 +48,7 @@ describe('Pulse Parallel Lane & Long Task Interruption Deep Tests', () => {
     const critA = criteria[0]?.id ?? 'criterion-1'
     const critB = criteria[1]?.id ?? 'criterion-2'
 
+    const started = new Set<string>()
     let activeLanes = 0
     let maxOverlappingLanes = 0
     let writtenA = false
@@ -56,7 +60,7 @@ describe('Pulse Parallel Lane & Long Task Interruption Deep Tests', () => {
       const text = currentRequestText(request.messages)
 
       // 1. Planner Step
-      if (text.includes('Return only JSON {"tasks":[...]}')) {
+      if (isPlanningRequest(text)) {
         return reply({
           tasks: [
             { id: 'stage-a', kind: 'edit', goal: '创建 module-a.ts', check: 'module-a.ts 存在', dependsOn: [], criterionIds: [critA] },
@@ -95,6 +99,10 @@ describe('Pulse Parallel Lane & Long Task Interruption Deep Tests', () => {
       const isStageB = text.includes('"id":"stage-b"')
 
       try {
+        if (isStageA || isStageB) {
+          started.add(isStageA ? 'a' : 'b')
+          await vi.waitFor(() => expect(started.size).toBe(2), { timeout: 3000, interval: 10 })
+        }
         if (isStageA) {
           if (!writtenA) {
             writtenA = true
@@ -140,6 +148,9 @@ describe('Pulse Parallel Lane & Long Task Interruption Deep Tests', () => {
       const taskOutcome = await run.taskOutcome()
       expect(taskOutcome?.status).toBe('accepted')
       expect(taskOutcome?.criteria.every(c => c.status === 'passed')).toBe(true)
+
+      expect(maxOverlappingLanes).toBeGreaterThanOrEqual(2)
+      expect(toolExecutions.sort()).toEqual(['module-a.ts', 'module-b.ts'])
 
       // Verify files were actually written to project cwd
       const fileA = await readFile(join(cwd, 'module-a.ts'), 'utf8')
@@ -195,7 +206,7 @@ describe('Pulse Parallel Lane & Long Task Interruption Deep Tests', () => {
       const text = currentRequestText(request.messages)
 
       // 1. Planner Step
-      if (text.includes('Return only JSON {"tasks":[...]}')) {
+      if (isPlanningRequest(text)) {
         // Resuming after mid-flight interruption: verify existing deliverables, implement pending beta
         if (run1Cancelled) {
           return reply({
@@ -374,7 +385,7 @@ describe('Pulse Parallel Lane & Long Task Interruption Deep Tests', () => {
       const request = JSON.parse(String(init?.body))
       const text = currentRequestText(request.messages)
 
-      if (text.includes('Return only JSON {"tasks":[...]}')) {
+      if (isPlanningRequest(text)) {
         return reply({
           tasks: [
             { id: 'stage-passed', kind: 'edit', goal: '创建 passed.ts', check: 'passed.ts 存在', dependsOn: [], criterionIds: [crit1] },

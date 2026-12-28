@@ -63,6 +63,55 @@ describe('page navigation and recovery', () => {
     expect(screen.getByRole('button', { name: '保存全部' })).not.toHaveProperty('disabled', true)
   })
 
+  it('keeps a new provider and unknown fields across an external conflict and a cancelled reload', async () => {
+    const f = settingsFixture()
+    Object.assign(f.config, { futureOption: { nested: true } })
+    const request = f.transport.request
+    const puts: any[] = []
+    f.transport.request = async (path,init) => {
+      if (path === '/api/config' && init?.method === 'PUT') {
+        puts.push(JSON.parse(String(init.body)))
+        return Response.json({error:'CONFIG_CONFLICT'},{status:409})
+      }
+      return request(path,init)
+    }
+    render(<PulseDesignSystem><SettingsPage transport={f.transport} canEditConfig onClose={() => {}}/></PulseDesignSystem>)
+    fireEvent.click(screen.getByRole('button',{name:'模型与服务商'}))
+    fireEvent.click(await screen.findByText('手动配置'))
+    fireEvent.change(await screen.findByLabelText('显示名称'),{target:{value:'Local example'}})
+    fireEvent.change(screen.getByLabelText(/^服务地址/),{target:{value:'http://localhost:9100/v1'}})
+    fireEvent.click(screen.getByText('完成编辑'))
+    fireEvent.click(screen.getByText('保存全部'))
+    await screen.findByText(/配置文件已被外部修改/)
+    expect(puts).toHaveLength(1)
+    expect(puts[0].config.providers['provider-3'].name).toBe('Local example')
+    expect(puts[0].config.futureOption).toEqual({nested:true})
+    expect(puts[0].config.jarvis.token).toBe('__PULSE_KEEP_SECRET__')
+    fireEvent.click(screen.getByText('重新加载'))
+    fireEvent.click(await screen.findByRole('button',{name:'取消',exact:true}))
+    expect(screen.getByText('Local example',{selector:'summary strong'})).toBeTruthy()
+    expect(screen.getByText('有未保存的修改')).toBeTruthy()
+    expect(f.writes).toEqual([{path:'/api/config/validate',method:'POST'}])
+  })
+
+  it('opens the invalid route after saving from another category without losing the draft',async () => {
+    const f = settingsFixture()
+    const request = f.transport.request
+    f.transport.request = (path,init) => path === '/api/config/validate'
+      ? Promise.resolve(Response.json({error:'DUPLICATE_TASK_MODEL_ROUTE_CANDIDATE:reason'},{status:400}))
+      : request(path,init)
+    render(<PulseDesignSystem><SettingsPage transport={f.transport} canEditConfig onClose={()=>{}}/></PulseDesignSystem>)
+    fireEvent.click(screen.getByRole('button',{name:'高级配置'}))
+    const field = await screen.findByLabelText('完整配置 JSON')
+    await waitFor(()=>expect((field as HTMLTextAreaElement).value).toContain('providers'))
+    fireEvent.change(field,{target:{value:JSON.stringify({...f.config,taskRouting:{reason:['sample/chat','sample/chat']}})}})
+    fireEvent.click(screen.getByText('保存全部'))
+    await screen.findByText(/路由中有重复模型/)
+    await waitFor(()=>expect(document.querySelector('[data-setting=reason]')).toHaveProperty('open',true))
+    expect(screen.getByText('有未保存的修改')).toBeTruthy()
+    expect(f.writes).toEqual([])
+  })
+
   it('keeps the explicit Responses choice in the provider draft and clears it when switching to a native vendor', async () => {
     const fixture = settingsFixture()
     render(<PulseDesignSystem><SettingsPage transport={fixture.transport} canEditConfig onClose={() => {}}/></PulseDesignSystem>)
@@ -112,22 +161,29 @@ describe('page navigation and recovery', () => {
     fireEvent.click(screen.getByRole('button', { name: '知道了', exact: true }))
   })
 
-  it('recovers invalid advanced JSON by formatting or explicitly cancelling the draft', async () => {
+  it('protects invalid advanced JSON across navigation and formats a corrected draft', async () => {
     const fixture = settingsFixture()
     render(<PulseDesignSystem><SettingsPage transport={fixture.transport} canEditConfig onClose={() => {}}/></PulseDesignSystem>)
     fireEvent.click(screen.getByRole('button', { name: '高级配置', exact: true }))
     const field = await screen.findByRole('textbox', { name: '完整配置 JSON' })
     await waitFor(() => expect((field as HTMLTextAreaElement).value).toContain('providers'))
+    const original = JSON.parse((field as HTMLTextAreaElement).value)
     fireEvent.change(field, { target: { value: '{ invalid' } })
     expect((screen.getByRole('button', { name: '保存全部' }) as HTMLButtonElement).disabled).toBe(true)
     expect((screen.getByRole('button', { name: '取消修改' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.getByRole('button', { name: '格式化草稿' })).toHaveProperty('disabled',true)
+    fireEvent.click(screen.getByRole('button',{name:'网络'}))
+    fireEvent.click(screen.getByRole('button',{name:/前往处理/}))
+    const corrected = screen.getByLabelText('完整配置 JSON') as HTMLTextAreaElement
+    expect(corrected.value).toBe('{ invalid')
+    fireEvent.change(corrected,{target:{value:JSON.stringify(original)}})
     fireEvent.click(screen.getByRole('button', { name: '格式化草稿' }))
-    expect((field as HTMLTextAreaElement).value).toContain('providers')
-    expect(screen.getByText('所有修改已保存')).toBeTruthy()
-    fireEvent.change(field, { target: { value: '{ invalid again' } })
+    expect(corrected.value).toContain('providers')
+    expect(screen.queryByRole('button',{name:'保存全部'})).toBeNull()
+    fireEvent.change(corrected, { target: { value: '{ invalid again' } })
     fireEvent.click(screen.getByRole('button', { name: '取消修改' }))
     fireEvent.click(await screen.findByRole('button', { name: '确认', exact: true }))
-    await waitFor(() => expect((field as HTMLTextAreaElement).value).toContain('providers'))
+    await waitFor(() => expect(corrected.value).toContain('providers'))
     expect(fixture.writes).toEqual([])
   })
 
@@ -179,9 +235,10 @@ describe('page navigation and recovery', () => {
     }
     render(<PulseDesignSystem><SettingsPage transport={transport} canEditConfig onClose={() => {}}/></PulseDesignSystem>)
     fireEvent.click(screen.getByRole('button', { name: '审批与代审', exact: true }))
+    fireEvent.click(await screen.findByText('命令授权', {selector:'summary strong'}))
     fireEvent.click(await screen.findByText('受信程序路径'))
     const name = await screen.findByRole('textbox', { name: '路径映射 1 程序名' })
-    expect((screen.getByRole('button', { name: '取消修改' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByRole('button',{name:'取消修改'})).toBeNull()
     fireEvent.change(name, { target: { value: 'program2' } })
     expect((name as HTMLInputElement).value).toBe('program2')
     expect((screen.getByRole('textbox', { name: '路径映射 2 受信路径' }) as HTMLTextAreaElement).value).toBe('/bin/git')
@@ -191,8 +248,7 @@ describe('page navigation and recovery', () => {
     fireEvent.click(screen.getByRole('button', { name: '取消修改' }))
     fireEvent.click(await screen.findByRole('button', { name: '确认', exact: true }))
     await waitFor(() => expect((screen.getByRole('textbox', { name: '路径映射 1 程序名' }) as HTMLInputElement).value).toBe('program1'))
-    expect(screen.getByText('所有修改已保存')).toBeTruthy()
-    expect((screen.getByRole('button', { name: '保存全部' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.queryByRole('button',{name:'保存全部'})).toBeNull()
     fireEvent.change(screen.getByRole('textbox', { name: '路径映射 1 程序名' }), { target: { value: '' } })
     expect((screen.getByRole('button', { name: '取消修改' }) as HTMLButtonElement).disabled).toBe(false)
     expect((screen.getByRole('button', { name: '保存全部' }) as HTMLButtonElement).disabled).toBe(true)

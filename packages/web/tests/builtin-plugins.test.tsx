@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useState } from 'react'
 import { BuiltinPlugins } from '../src/BuiltinPlugins.js'
 import { SettingsPage } from '../src/SettingsPage.js'
@@ -78,7 +78,7 @@ it('shows an inherited plugin as enabled and a saved disable keeps that connecti
   expect(screen.getByText(/图片生成/).parentElement?.textContent).toContain('继承自更早的主机配置')
   fireEvent.click(screen.getByRole('switch', { name: '启用图片生成' }))
   fireEvent.click(screen.getByRole('button', { name: '保存全部' }))
-  await screen.findByText('所有修改已保存')
+  await waitFor(() => expect(screen.queryByText('有未保存的修改')).toBeNull())
   expect(writes[0]?.config.builtinPlugins.image_gen).toMatchObject({ enabled: false, connection: { baseURL: 'http://127.0.0.1:9', model: 'inherited-model', adapter: 'custom' } })
   expect(writes[0]?.config.builtinPlugins.video_gen).toBeUndefined()
 })

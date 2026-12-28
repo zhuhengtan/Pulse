@@ -1,0 +1,148 @@
+.voice-panel {
+  position: fixed;
+  z-index: 1050;
+  right: 24px;
+  bottom: 24px;
+  width: min(380px, calc(100vw - 48px));
+  max-height: calc(100dvh - 48px);
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 16px 20px;
+  color: var(--ink);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  box-shadow: 0 10px 44px #0002;
+  overflow-wrap: anywhere;
+}
+.voice-panel button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  border: 0;
+  cursor: pointer;
+  border-radius: 10px;
+  min-height: 44px;
+  min-width: 44px;
+}
+.voice-panel button:hover,
+.voice-panel button[aria-pressed='true'],
+.voice-panel .vp-caption button {
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+}
+.voice-panel header,
+.voice-panel footer,
+.vp-wave {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.voice-panel header img.pulse-brand {
+  width: 30px;
+  height: 30px;
+}
+.voice-panel strong {
+  display: block;
+  text-align: center;
+  font-size: 1.12em;
+  margin: 14px 0;
+}
+.voice-panel small,
+.vp-interim {
+  display: block;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.vp-caption {
+  max-height: 38dvh;
+  overflow: auto;
+}
+.vp-caption p {
+  line-height: 1.6;
+  max-height: 18dvh;
+  overflow: auto;
+}
+.voice-panel .vp-caption button {
+  width: 100%;
+  padding: 10px;
+  margin: 4px 0;
+}
+.voice-panel footer,
+.vp-wave {
+  justify-content: center;
+  gap: 18px;
+  margin: 20px 0 6px;
+}
+.voice-panel footer button,
+.voice-panel .vp-end {
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  height: 48px;
+  width: 48px;
+  font-size: 19px;
+}
+.voice-panel .vp-end,
+.voice-panel .vp-end:hover {
+  background: #cf3542;
+  color: white;
+  border-color: transparent;
+}
+.vp-wave {
+  height: 62px;
+  gap: 4px;
+}
+.vp-wave i {
+  background: var(--ink);
+  width: 4px;
+  border-radius: 8px;
+}
+.voice-panel.vp-small {
+  padding: 8px 12px;
+  width: auto;
+}
+.composer-voice-feedback .dictation-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+}
+.dictation-wave i {
+  display: block;
+  width: 3px;
+  background: var(--ink);
+  border-radius: 4px;
+}
+.dictation-cancel-hint {
+  display: none;
+}
+@media (pointer: coarse) {
+  .composer-voice-feedback .pulse-button {
+    min-height: 44px;
+    min-width: 44px;
+    margin-left: 0;
+  }
+  .dictation-cancel-hint {
+    display: inline;
+    margin-left: auto;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vp-wave i {
+    transition: height 80ms linear;
+  }
+}
+@media (max-width: 767px) {
+  .composer-voice-feedback {
+    flex-wrap: wrap;
+  }
+  .rich-composer .composer-voice-button {
+    touch-action: none;
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

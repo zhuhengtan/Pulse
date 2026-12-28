@@ -6,7 +6,9 @@ import { runShell } from '../../packages/adapters/dist/tools/shell.js'
 import { manifest, hash, save } from './long-task-lib.mjs'
 
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)))
-const packages = ['runtime', 'adapters', 'server', 'tool-sdk']
+const linked = ['runtime', 'adapters', 'server', 'tool-sdk']
+
+const packages = [...linked, 'data']
 
 /** Installed dependencies, never task implementation or candidate tests. Fresh copies only. */
 export async function prepareEvaluationSupport(workspace) {
@@ -15,15 +17,24 @@ export async function prepareEvaluationSupport(workspace) {
     const target = join(workspace, 'packages', pkg)
     await mkdir(target, { recursive: true })
     await cp(join(root, 'packages', pkg, 'dist'), join(target, 'dist'), { recursive: true, force: false, errorOnExist: true })
-    await symlink(join(root, 'packages', pkg, 'node_modules'), join(target, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
+    if (pkg === 'data') {
+      const meta = join(target, 'package.json')
+      const pinned = await readFile(join(root, 'packages/data/package.json'))
+      try { await writeFile(meta, pinned, { flag: 'wx' }) }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error
+        assert.deepEqual(await readFile(meta), pinned, 'EVAL_DATA_PACKAGE_CHANGED')
+      }
+    }
+    if (linked.includes(pkg)) await symlink(join(root, 'packages', pkg, 'node_modules'), join(target, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
   }
   return evaluationSupportManifest(workspace)
 }
 
 export async function evaluationSupportManifest(workspace) {
-  const files = {}
+  const files = { 'packages/data/package.json': hash(await readFile(join(workspace, 'packages/data/package.json'))) }
   for (const pkg of packages) for (const [name, value] of Object.entries(await manifest(join(workspace, 'packages', pkg, 'dist')))) files[`packages/${pkg}/dist/${name}`] = value
-  for (const name of ['node_modules', ...packages.map(p => `packages/${p}/node_modules`)]) files[name] = await realpath(join(workspace, name))
+  for (const name of ['node_modules', ...linked.map(p => `packages/${p}/node_modules`)]) files[name] = await realpath(join(workspace, name))
   return files
 }
 
@@ -50,7 +61,7 @@ export async function probeEvaluationEnvironment(workspace, destination) {
     save(join(destination, 'result.json'), receipt)
     return receipt
   } finally {
-    try { await cp(probe, destination, { recursive: true, force: false, errorOnExist: true }) }
+    try { await cp(probe, join(destination, 'probe'), { recursive: true, force: false, errorOnExist: true }) }
     finally { await rm(probe, { recursive: true, force: true }) }
   }
 }

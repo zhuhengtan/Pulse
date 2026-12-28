@@ -5,10 +5,13 @@ export function toOpenAIPayload(
   capability: ModelCapabilityProfile,
   provider = 'openai',
 ): Record<string, unknown> {
+  // Ollama rejects a JSON null in assistant history, including an empty turn
+  // followed by a local correction. Keep the turn and any tool calls paired.
+  const emptyAssistant = ['ollama', 'ollama-remote', 'ollama-cloud'].includes(provider) ? '' : null
   const messages = canonical.messages.map((msg) => {
     const base: Record<string, unknown> = {
       role: msg.role,
-      content: msg.content === null ? null : typeof msg.content === 'string' ? msg.content : msg.content.map(part => part.type === 'text' ? part : ({ type: 'image_url', image_url: { url: part.source.type === 'url' ? part.source.data : `data:${part.source.mediaType};base64,${part.source.data}` } })),
+      content: msg.content === null && msg.role === 'assistant' ? emptyAssistant : !Array.isArray(msg.content) ? msg.content : msg.content.map(part => part.type === 'text' ? part : ({ type: 'image_url', image_url: { url: part.source.type === 'url' ? part.source.data : `data:${part.source.mediaType};base64,${part.source.data}` } })),
     }
     if (msg.name) base.name = msg.name
     if (msg.toolCallId) base.tool_call_id = msg.toolCallId
@@ -130,7 +133,9 @@ export function parseOpenAISseEvents(raw: unknown): CanonicalStreamEvent[] {
   }
 
   if (Array.isArray(root.choices) && root.choices.length > 0) {
-    const choice = root.choices[0] as Record<string, unknown>
+    const firstChoice: unknown = root.choices[0]
+    if (!firstChoice || typeof firstChoice !== 'object' || Array.isArray(firstChoice)) return events
+    const choice = firstChoice as Record<string, unknown>
     const delta = choice.delta as Record<string, unknown> | undefined
 
     if (typeof delta?.content === 'string' && delta.content.length > 0) {

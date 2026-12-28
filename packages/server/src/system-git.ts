@@ -10,6 +10,7 @@ const exec = promisify(execFile)
 const TRUSTED_GIT_DIRECTORIES = ['/usr/bin', '/bin', '/Library/Developer/CommandLineTools/usr/bin', '/Applications/Xcode.app/Contents/Developer/usr/bin']
 
 const READS = [
+  ['ls-files', '--modified', '--deleted', '--others', '--exclude-standard', '-z', '--', '.'],
   ['rev-parse', '--show-toplevel'],
   ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', '.'],
   ['ls-files', '--cached', '--others', '--exclude-standard', '-z'],

@@ -4,19 +4,21 @@ import { diffFiles, parseDiff } from './diff.js'
 import { MonacoDiff } from './MonacoDiff.js'
 import './diff.css'
 
+type DiffMode = 'unified' | 'split'
+
 export function DiffViewer({ text, path }: { text: string; path?: string }) {
+  const [mode, setMode] = useState<DiffMode>(() => { try { return localStorage.getItem('pulse-diff-mode') === 'split' ? 'split' : 'unified' } catch { return 'unified' } })
+  const changeMode = (value: DiffMode) => { setMode(value); try { localStorage.setItem('pulse-diff-mode', value) } catch { /* Optional client preference. */ } }
   // A new patch resets selection while keeping the user's display preference.
-  return <DiffContent key={text} text={text} {...(path ? { path } : {})} />
+  return <DiffContent key={text} text={text} mode={mode} changeMode={changeMode} {...(path ? { path } : {})} />
 }
 
-function DiffContent({ text, path }: { text: string; path?: string }) {
-  const [mode, setMode] = useState<'unified' | 'split'>(() => { try { return localStorage.getItem('pulse-diff-mode') === 'split' ? 'split' : 'unified' } catch { return 'unified' } })
+function DiffContent({ text, path, mode, changeMode }: { text: string; path?: string; mode: DiffMode; changeMode: (value: DiffMode) => void }) {
   const [fileIndex, setFileIndex] = useState(0), [hunkIndex, setHunkIndex] = useState(0), [wrap, setWrap] = useState(false)
   const files = useMemo(() => diffFiles(text, path), [text, path])
   const lines = useMemo(() => parseDiff(text), [text])
   const added = lines.filter(line => line.kind === 'add').length, removed = lines.filter(line => line.kind === 'delete').length
   const file = files[fileIndex], hunk = file?.hunks[hunkIndex]
-  const changeMode = (value: 'unified' | 'split') => { setMode(value); try { localStorage.setItem('pulse-diff-mode', value) } catch { /* Optional client preference. */ } }
   return <section className={`diff-viewer diff-${mode}`} aria-label="代码差异">
     <div className="diff-toolbar">
       <div role="group" aria-label="差异显示方式"><PulseButton aria-pressed={mode === 'unified'} onClick={() => changeMode('unified')}>统一视图</PulseButton><PulseButton aria-pressed={mode === 'split'} onClick={() => changeMode('split')}>左右对照</PulseButton></div>

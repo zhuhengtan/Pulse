@@ -20,6 +20,7 @@ export class UpdateManager {
   readonly root: string
   private timer: NodeJS.Timeout | undefined
   private attempts = 0
+  private operationError: string | undefined
   private checking: Promise<void> | undefined
   private downloading: Promise<void> | undefined
   private verifiedFrontends = new Map<string, ComponentManifest['files']>()
@@ -40,20 +41,41 @@ export class UpdateManager {
     return this.shellRegistration
   }
   async status(local = true) {
+    // Snapshot in-flight operations first. A 202 response can race the first durable transition.
+    const operation = this.downloading ? 'downloading' : this.checking ? 'checking' : undefined
     const state = await readState(this.root, this.options.dataDir)
     const frontend = state.active.frontend
     const publicState = { frontend: frontend ? releaseId(frontend.manifest) : 'bundled', frontendVersion: frontend?.manifest.version ?? await bundledFrontendVersion(this.options.frontendDirectory), protocols: { http: 1, events: 1 } }
     if (!local) return publicState
-    return { ...state, ...publicState, recovery: (await readUpdateResume(this.options.dataDir).catch(() => undefined))?.runs, progress: await readDownloadProgress(this.root, this.options.dataDir, state.downloadId, state.phase),
+    const context = this.context(undefined, state.shell)
+    const automatic = this.resolveUpdates(state, publicState.frontendVersion, false)
+    const manual = state.failed.length ? this.resolveUpdates(state, publicState.frontendVersion, true) : automatic
+    const desktop = state.available.find(item => item.component === 'shell' && (!context.shell || compareVersion(item.version, context.shell) > 0))
+    const changes = (target?: Selection) => target ? (['backend', 'frontend'] as const).filter(key =>
+      state.active[key]?.directory !== target[key]?.directory) : []
+    const incompatible = (target?: Selection) => Object.values(target ?? {}).flatMap(item =>
+      compatible(item.manifest, this.context(target?.backend?.manifest.version, state.shell)))
+    const enabled = !this.options.development || Boolean(this.options.indexUrl)
+    const trusted = Object.keys(this.keys()).length > 0
+    const plan = {
+      enabled, trusted, revision: this.revision(state),
+      automatic: automatic.items.map(releaseId), manual: manual.items.map(releaseId),
+      desktop: desktop && releaseId(desktop), blocked: manual.blocked,
+      staged: changes(state.staged), previous: changes(state.previous),
+      applyBlocked: incompatible(state.staged), rollbackBlocked: incompatible(state.previous),
+    }
+    return { ...state, ...publicState, phase: operation ?? state.phase, plan,
+      ...(this.operationError && { error: this.operationError }), recovery: (await readUpdateResume(this.options.dataDir).catch(() => undefined))?.runs, progress: await readDownloadProgress(this.root, this.options.dataDir, state.downloadId, state.phase),
       lastBackend: state.lastBackend ? { version: state.lastBackend.manifest.version } : undefined,
       running: { backend: this.options.backendVersion, shell: this.options.shellVersion ?? state.shell?.version, runtimeDirectory: this.options.runtimeDirectory },
       modules: await (this.moduleVersions ??= backendModuleVersions()),
       environment: { node: process.versions.node, chromium: this.options.chromium ?? state.shell?.chromium },
-      enabled: !this.options.development, trusted: Object.keys(this.keys()).length > 0,
+      enabled: !this.options.development, trusted,
       // Paths, envelopes and key material are not needed in the management UI.
       active: this.summary(state.active), previous: state.previous ? this.summary(state.previous) : undefined,
       staged: state.staged ? this.summary(state.staged) : undefined,
-      available: state.available.map(({ component, version, notes, artifact, requires }) => ({ component, version, notes, downloadUrl: artifact.url, bytes: artifact.bytes, requires })),
+      available: state.available.map(item => ({ id: releaseId(item), component: item.component, version: item.version, notes: item.notes,
+        downloadUrl: item.artifact.url, bytes: item.artifact.bytes, requires: item.requires })),
     }
   }
   private summary(selection: Selection) { return Object.fromEntries(Object.entries(selection).map(([key, item]) => [key, { version: item.manifest.version, id: releaseId(item.manifest) }])) }
@@ -63,9 +85,18 @@ export class UpdateManager {
   private async mutate(work: (state: UpdateState) => Promise<void>): Promise<void> {
     await withUpdateLock(this.root, async () => { const state = await readState(this.root, this.options.dataDir); await work(state); await atomicJson(statePath(this.root, this.options.dataDir), state) })
   }
+  // Errors before a lock is acquired or while committing cannot be recorded in that same state file.
+  private async trackOperation(operation: Promise<void>) {
+    this.operationError = undefined
+    try { await operation }
+    catch (error) {
+      this.operationError = error instanceof Error && /^UPDATE_[A-Z_]+$/.test(error.message) ? error.message : 'UPDATE_STORAGE_FAILED'
+      throw error
+    }
+  }
   async check(): Promise<void> {
     if (this.checking) return this.checking
-    this.checking = this.runCheck().finally(() => { this.checking = undefined })
+    this.checking = this.trackOperation(this.runCheck()).finally(() => { this.checking = undefined })
     return this.checking
   }
   private async runCheck(): Promise<void> {
@@ -97,20 +128,39 @@ export class UpdateManager {
       } catch (error) { state.phase = state.pending ? 'waiting' : 'failed'; state.error = error instanceof Error ? error.message : 'UPDATE_CHECK_FAILED' }
     })
   }
-  /** Resolve the newest compatible backend/frontend pair, including a frontend-only release. */
-  select(state: UpdateState): ComponentMetadata[] {
-    const baseBackend = state.active.backend?.manifest.version ?? this.options.backendVersion
-    const candidates = state.available.filter(m => !state.failed.includes(releaseId(m)))
-    const backends = candidates.filter(m => m.component === 'backend' && compareVersion(m.version, baseBackend) > 0 && !compatible(m, this.context(undefined, state.shell)).length)
-    const backend = backends[0], backendVersion = backend?.version ?? baseBackend
-    const currentFrontend = state.active.frontend?.manifest.version ?? '0.0.0'
-    const frontend = candidates.find(m => m.component === 'frontend' && compareVersion(m.version, currentFrontend) > 0 && !compatible(m, this.context(backendVersion, state.shell)).length)
-    state.blocked = [...new Set(candidates.filter(m => m.component !== 'shell').flatMap(m => compatible(m, this.context(backendVersion, state.shell))))]
-    return [backend, frontend].filter((m): m is ComponentMetadata => Boolean(m))
+  private revision(state: UpdateState) {
+    const { active, staged, previous, phase, pending, force } = state
+    return createHash('sha256').update(JSON.stringify([active, staged, previous, phase, pending, force,
+      this.context(undefined, state.shell)])).digest('hex')
+  }
+  /** Same pair resolution for the read-only preview and the download under lock. */
+  private resolveUpdates(state: UpdateState, bundled: string | undefined, retry: boolean) {
+    const base = state.active.backend?.manifest.version ?? this.options.backendVersion
+    const frontend = state.active.frontend?.manifest.version ?? bundled ?? '0.0.0'
+    const candidates = state.available.filter(m => retry || !state.failed.includes(releaseId(m)))
+    const items: ComponentMetadata[] = []
+    const blocked: Partial<Record<'backend' | 'frontend', string[]>> = {}
+    for (const key of ['backend', 'frontend'] as const) {
+      const context = this.context(items[0]?.version ?? base, state.shell)
+      for (const m of candidates) {
+        if (m.component !== key || compareVersion(m.version, key === 'backend' ? base : frontend) <= 0) continue
+        const reasons = compatible(m, context)
+        if (reasons.length) { blocked[key] ??= reasons; continue }
+        items.push(m)
+        delete blocked[key]
+        break
+      }
+    }
+    return { items, blocked }
+  }
+  select(state: UpdateState, bundled?: string) {
+    const targets = this.resolveUpdates(state, bundled, false)
+    state.blocked = [...new Set(Object.values(targets.blocked).flat())]
+    return targets.items
   }
   async download(retry = false): Promise<void> {
     if (this.downloading) return this.downloading
-    this.downloading = this.runDownload(retry).finally(() => { this.downloading = undefined })
+    this.downloading = this.trackOperation(this.runDownload(retry)).finally(() => { this.downloading = undefined })
     return this.downloading
   }
   private async runDownload(retry: boolean): Promise<void> {
@@ -123,7 +173,8 @@ export class UpdateManager {
       await atomicJson(statePath(this.root, this.options.dataDir), state)
       try {
         await progress.start()
-        for (const metadata of this.select(state)) {
+        const bundled = state.active.frontend ? undefined : await bundledFrontendVersion(this.options.frontendDirectory)
+        for (const metadata of this.select(state, bundled)) {
           const id = releaseId(metadata), destination = join(this.root, 'updates', 'components', id)
           const envelope = await readJson(join(this.root, 'updates', 'manifests', id + '.json'), undefined)
           const verified = signedValue(envelope, componentSchema, this.keys())
@@ -152,8 +203,9 @@ export class UpdateManager {
       finally { await progress.finish(); delete state.downloadId; delete state.progress }
     })
   }
-  async requestApply(rollback = false, force = false): Promise<void> {
+  async requestApply(rollback = false, force = false, expectedRevision?: unknown): Promise<void> {
     await this.mutate(async state => {
+      if (expectedRevision !== undefined && expectedRevision !== this.revision(state)) throw new Error('UPDATE_TARGET_CHANGED')
       if (rollback) {
         if (!state.previous) throw new Error('UPDATE_NO_PREVIOUS_VERSION')
         for (const item of Object.values(state.previous)) if (compatible(item.manifest, this.context(state.previous.backend?.manifest.version, state.shell)).length) throw new Error('UPDATE_ROLLBACK_INCOMPATIBLE')

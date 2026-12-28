@@ -60,6 +60,31 @@ function execute(root, command, args) {
   if (result.error) throw result.error
   if (result.status !== 0) throw Error(`BUILD_FAILED:${command}:${result.status ?? result.signal}`)
 }
+// Read-only gate for consumers that execute compiled code. A missing receipt,
+// concurrent rebuild, input drift or a single changed output invalidates the run.
+export async function verifyBuild(kind = 'workspace', options = {}) {
+  const root = resolve(options.root ?? repository)
+  const cache = join(root, '.pulse-dev', 'build-state')
+  const file = join(cache, kind + '.json')
+  const checkLock = async () => {
+    if (await stat(join(cache, 'lock')).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })) throw Error('BUILD_IN_PROGRESS')
+  }
+  await checkLock()
+  const stamp = await readFile(file, 'utf8').catch(error => {
+    if (error.code !== 'ENOENT') throw error
+    throw Error('BUILD_RECEIPT_MISSING:' + kind)
+  })
+  const saved = JSON.parse(stamp)
+  if (saved?.schema !== 1 || !saved.input || !saved.output) throw Error('BUILD_RECEIPT_INVALID:' + kind)
+  if (saved.input !== await buildFingerprint(root, options.identity)) throw Error('BUILD_INPUT_CHANGED:' + kind)
+  if (saved.output !== await outputDigest(root, options.outputs ?? outputPaths(kind))) throw Error('BUILD_OUTPUT_CHANGED:' + kind)
+  await checkLock()
+  if (stamp !== await readFile(file, 'utf8')) throw Error('BUILD_CHANGED_DURING_CHECK')
+  return saved
+}
+
 export async function ensureBuild(kind = 'workspace', options = {}) {
   const root = resolve(options.root ?? repository), outputs = options.outputs ?? outputPaths(kind)
   const run = options.run ?? ((command, args) => execute(root, command, args))

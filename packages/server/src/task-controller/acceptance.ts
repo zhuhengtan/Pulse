@@ -66,7 +66,8 @@ export function acceptanceFailure(record: TaskRecord, results: AcceptanceResult[
     }
     if (!result || result.status !== 'passed') return { status: result?.status === 'failed' ? 'not_met' : 'unverifiable', reason: `INDEPENDENT_ACCEPTANCE_${result?.status === 'failed' ? 'FAILED' : 'UNAVAILABLE'}: ${check.id}: ${result?.reason ?? 'not executed'}` }
   }
-  if (requiredArgumentChecks(record).some(c => c.id === criterionId)) {
+  // Legacy runs retain the implicit CLI suite. New runs enforce only caller-declared checks.
+  if (record.workPolicyVersion !== 1 && requiredArgumentChecks(record).some(c => c.id === criterionId)) {
     const covers = new Set(checks.flatMap(c => c.covers))
     const missing = argumentCheckKinds.filter(k => !covers.has(k))
     if (missing.length) return { status: 'unverifiable', reason: `INDEPENDENT_ACCEPTANCE_REQUIRED: missing ${missing.join(', ')}. Candidate unit tests and source-text assertions cannot prove CLI rejection before side effects.` }

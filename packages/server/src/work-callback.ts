@@ -45,6 +45,7 @@ export function workCallback(input: Omit<WorkCallback, 'id' | 'createdAt' | 'sta
 
 /** Questions may be clarified by the agent; human permission never may. */
 export function agentAnswerableQuestion(input: Record<string, unknown>): boolean {
+  if(input.decisionScope==='intent-clarification'||input.decisionScope==='intent-release'||input.decisionScope==='memory-write')return false
   if (input.toolName === 'ask.confirm' || input.tool === 'ask.confirm') return false
   if (/(?:execution|approval|authoriz|permission|confirm)/i.test(String(input.decisionScope ?? '') + ' ' + String(input.decisionId ?? ''))) return false
   return !/(?:同意|批准|授权|允许|是否.{0,8}执行|是否.{0,8}继续|approve|authoriz|permission|allow|execute the plan)/i.test(String(input.prompt ?? '') + ' ' + JSON.stringify(input.options ?? []))

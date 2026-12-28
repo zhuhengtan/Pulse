@@ -7,6 +7,7 @@ export interface H5DeviceRecord {
   clientType?: 'web' | 'h5' | 'electron'
   id: string
   tokenHash: string
+  voiceDictation?: boolean
   name: string
   createdAt: string
   lastUsedAt: string
@@ -57,7 +58,13 @@ export class H5AuthStore {
     this.loaded = true
   }
 
-  private async persist(): Promise<void> {
+  private writes:Promise<void>=Promise.resolve()
+  private persist(){
+    const next=this.writes.catch(()=>{}).then(()=>this.writeDevices())
+    this.writes=next
+    return next
+  }
+  private async writeDevices(): Promise<void> {
     const tmp = `${this.devicesPath}.tmp-${randomUUID()}`
     await writeFile(tmp, JSON.stringify(this.devices, null, 2), { mode: 0o600 })
     await rename(tmp, this.devicesPath)
@@ -174,14 +181,24 @@ export class H5AuthStore {
 
   async listDevices(): Promise<Array<Omit<H5DeviceRecord, 'tokenHash'>>> {
     await this.init()
-    return this.devices.map(({ id, name, createdAt, lastUsedAt, clientType, scope }) => ({
+    return this.devices.map(({ id, name, createdAt, lastUsedAt, clientType, scope, voiceDictation }) => ({
       id,
       name,
       createdAt,
       lastUsedAt,
       ...(clientType ? { clientType } : {}),
       scope: scope ?? 'paired',
+      ...(scope==='paired' && voiceDictation===true ? {voiceDictation:true}:{}),
     }))
+  }
+
+  async allowDictation(id:string,enabled:boolean){
+    await this.init()
+    const record=this.devices.find(d=>d.id===id && d.scope==='paired')
+    if(!record)return false
+    record.voiceDictation=enabled
+    try{await this.persist()}catch(e){record.voiceDictation=false;throw e}
+    return true
   }
 
   async revokeDevice(deviceId: string): Promise<boolean> {

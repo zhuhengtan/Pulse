@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { readFile } from 'node:fs/promises'
@@ -29,7 +30,11 @@ const profile = config.providers?.[providerCode], row = profile?.models?.[modelI
 if (providerCode !== 'deepseek' || profile?.provider !== 'deepseek' || !row?.modelCode || !process.env[profile.apiKeyEnv ?? 'DEEPSEEK_API_KEY']) throw new Error('EVAL_CONFIG_OR_CREDENTIAL_MISSING')
 const model = row.modelCode, baseURL = profile.baseURL ?? 'https://api.deepseek.com'
 const nativeFetch = globalThis.fetch, pendingCaptures = new Set()
+// The isolated evaluator stops at the first provider fault, even if the Host
+// has a retry allowance. Keep the first response as the batch failure.
+let providerFault
 globalThis.fetch = async (url, init = {}) => {
+  if (providerFault) throw Object.assign(new Error(providerFault), { code: providerFault })
   const target = new URL(String(url))
   if (target.origin !== new URL(baseURL).origin || !target.pathname.endsWith('/chat/completions')) throw new Error('EVAL_UNEXPECTED_TRANSPORT')
   const body = JSON.parse(String(init.body))
@@ -39,10 +44,11 @@ globalThis.fetch = async (url, init = {}) => {
   append(join(caseDir, 'attempts.jsonl'), { type: 'attempt', at: new Date().toISOString(), ...count, model, effort: body.reasoning_effort, stream: !!body.stream, messageChars: JSON.stringify(body.messages).length, tools: body.tools?.length ?? 0, role: JSON.stringify(body.messages).includes('Pulse safety reviewer') ? 'approval' : JSON.stringify(body.messages).includes('Summarize the older conversation') ? 'compaction' : 'primary-or-controller' })
   try {
     const response = await nativeFetch(url, { ...init, signal: AbortSignal.any([...(init.signal ? [init.signal] : []), AbortSignal.timeout(180000)]) })
+    if (!response.ok) providerFault ??= 'PROVIDER_HTTP_' + response.status
     append(join(caseDir, 'attempts.jsonl'), { type: 'headers', sample: count.sample, status: response.status, at: new Date().toISOString(), durationMs: Date.now() - started })
     const capture = response.clone().text().then(text => {
       let usage = null, finish = null, toolCalls = [], content = ''
-      const chunks = body.stream ? text.split('\n').filter(line => line.startsWith('data: ') && !line.includes('[DONE]')).flatMap(line => { try { return [JSON.parse(line.slice(6))] } catch { return [] } }) : (() => { try { return [JSON.parse(text)] } catch { return [] } })()
+      const chunks = body.stream && response.headers.get('content-type')?.includes('text/event-stream') ? text.split('\n').filter(line => line.startsWith('data: ') && !line.includes('[DONE]')).flatMap(line => { try { return [JSON.parse(line.slice(6))] } catch { return [] } }) : (() => { try { return [JSON.parse(text)] } catch { return [] } })()
       for (const chunk of chunks) {
         if (chunk.usage) usage = chunk.usage
         const choice = chunk.choices?.[0]; if (choice?.finish_reason) finish = choice.finish_reason
@@ -56,6 +62,7 @@ globalThis.fetch = async (url, init = {}) => {
     pendingCaptures.add(capture); capture.finally(() => pendingCaptures.delete(capture))
     return response
   } catch (error) {
+    providerFault ??= 'PROVIDER_NETWORK_ERROR'
     append(join(caseDir, 'attempts.jsonl'), { type: 'transport-error', sample: count.sample, code: transportErrorCode(error) })
     throw error
   }
@@ -63,14 +70,14 @@ globalThis.fetch = async (url, init = {}) => {
 const provider = { provider: 'deepseek', defaultModel: model, apiKey: process.env[profile.apiKeyEnv ?? 'DEEPSEEK_API_KEY'], baseURL, maxContextTokens: row.maxContextTokens ?? 256000, maxOutputTokens: Math.min(row.maxOutputTokens ?? 16384, 16384), reasoningEffort: task.effort }
 const reference = `${providerCode}/${modelId}`
 const acceptance = taskId === 'LT01' ? evaluationRunnerAcceptance(workspace, caseDir, task.prompt) : taskId === 'LT02' ? evaluationResumeAcceptance(workspace, caseDir, task.prompt) : undefined
-const host = createLocalHost({ cwd: workspace, dataDir: join(caseDir, 'data'), logDir: join(caseDir, 'logs'), provider, providerProfiles: { [providerCode]: provider }, providerModels: { [reference]: { provider: providerCode, model, maxContextTokens: provider.maxContextTokens, maxOutputTokens: provider.maxOutputTokens, reasoningEffort: task.effort } }, activeProviderCode: providerCode, activeModel: reference, taskController: true, approvalMode: 'auto', allowNetwork: false, maxModelCalls: sampleLimit, maxTurns: Math.max(32, sampleLimit), ...(frozen.dataset.limits.perSampleMs === null ? {} : { maxRuntimeMs: frozen.dataset.limits.perSampleMs }), jarvis: { enabled: false }, acceptanceChecks: acceptance?.checks, capabilityPacks: [createBuiltinSkillCapabilityPack(), ...(acceptance ? [acceptance.pack] : [])], enabledCapabilityPacks: ['builtin-skills', ...(acceptance ? ['evaluation-acceptance'] : [])], systemPrompt: evaluationSystemPrompt({ productCalls: sampleLimit, evaluatorCalls }) })
+const host = createLocalHost({ cwd: workspace, dataDir: join(caseDir, 'data'), logDir: join(caseDir, 'logs'), provider, providerProfiles: { [providerCode]: provider }, providerModels: { [reference]: { provider: providerCode, model, maxContextTokens: provider.maxContextTokens, maxOutputTokens: provider.maxOutputTokens, reasoningEffort: task.effort } }, activeProviderCode: providerCode, activeModel: reference, taskRouting: { verify: [{ model: reference, reasoningEffort: task.effort }] }, taskController: true, approvalMode: 'auto', allowNetwork: false, maxModelCalls: sampleLimit, maxTurns: Math.max(32, sampleLimit), ...(frozen.dataset.limits.perSampleMs === null ? {} : { maxRuntimeMs: frozen.dataset.limits.perSampleMs }), jarvis: { enabled: false }, acceptanceChecks: acceptance?.checks, capabilityPacks: [createBuiltinSkillCapabilityPack(), ...(acceptance ? [acceptance.pack] : [])], enabledCapabilityPacks: ['builtin-skills', ...(acceptance ? ['evaluation-acceptance'] : [])], systemPrompt: evaluationSystemPrompt({ productCalls: sampleLimit, evaluatorCalls }) })
 let run, timer
 try {
   assertBeforeDeadline()
   if (restoring) {
     const saved = load(join(caseDir, 'session.json'))
     run = await host.resumeRun(saved.conversationId)
-    const pending = await run.pendingInteractions(), same = run.id === saved.runId && JSON.stringify(pending) === JSON.stringify(saved.pending)
+    const pending = await run.pendingInteractions(), same = run.id === saved.runId && isDeepStrictEqual(pending, saved.pending)
     save(join(caseDir, 'restore.json'), { sameRun: run.id === saved.runId, samePending: same, callsBefore: saved.calls, callsAfterRestore: load(join(output, 'budget.json')).samples[taskId] })
     if (!same) throw new Error('EVAL_PENDING_RESTORE_CHANGED')
     const item = pending[0].items[0]
@@ -100,7 +107,8 @@ try {
         if (answer.final && !restoring) {
           await Promise.allSettled([...pendingCaptures])
           save(join(caseDir, 'session.json'), { conversationId: run.conversationId, runId: run.id, pending: groups, calls: load(join(output, 'budget.json')).samples[taskId] })
-          // Deliberately terminate this disposable worker without graceful cancellation.
+          // Release admission and preserve the exact durable wait for the next process.
+          await host.close({ preserveHumanWaits: true, preserveRuns: true })
           process.exit(75)
         }
         if (answer.unanswered) {
@@ -128,8 +136,8 @@ try {
   }
   const outcome = await run.outcome(), usage = await run.usage(), taskOutcome = await run.taskOutcome()
   await Promise.allSettled([...pendingCaptures])
-  save(join(caseDir, 'result.json'), { taskId, effort: task.effort, completedAt: new Date().toISOString(), outcome, usage, taskOutcome: taskOutcome ?? null, outerAttempts: load(join(output, 'budget.json')).samples[taskId], changed: changes(load(join(caseDir, 'before.json')), await manifest(workspace)) })
+  save(join(caseDir, 'result.json'), { taskId, ...(providerFault ? { blockedReasons: [providerFault] } : {}), effort: task.effort, completedAt: new Date().toISOString(), outcome, usage, taskOutcome: taskOutcome ?? null, outerAttempts: load(join(output, 'budget.json')).samples[taskId], changed: changes(load(join(caseDir, 'before.json')), await manifest(workspace)) })
 } catch (error) {
-  save(join(caseDir, 'result.json'), { taskId, effort: task.effort, error: { code: error.code ?? error.name, message: String(error.message).replaceAll(provider.apiKey, '[redacted]').slice(0, 400) }, outerAttempts: load(join(output, 'budget.json')).samples[taskId], changed: changes(load(join(caseDir, 'before.json')), await manifest(workspace)) })
+  save(join(caseDir, 'result.json'), { taskId, ...(providerFault ? { blockedReasons: [providerFault] } : {}), effort: task.effort, error: { code: error.code ?? error.name, message: String(error.message).replaceAll(provider.apiKey, '[redacted]').slice(0, 400) }, outerAttempts: load(join(output, 'budget.json')).samples[taskId], changed: changes(load(join(caseDir, 'before.json')), await manifest(workspace)) })
   process.exitCode = 1
 } finally { clearTimeout(timer); await host.close() }

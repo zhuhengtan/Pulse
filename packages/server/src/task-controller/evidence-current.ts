@@ -1,3 +1,5 @@
+import { aggregateFingerprint, aggregateInput } from '../data-aggregate.js'
+import { realpath } from 'node:fs/promises'
 import { coversUnavailablePythonCheck } from './check-coverage.js'
 import { copyChanges } from './copy-evidence.js'
 import { inPlaceChanges } from './inplace-evidence.js'
@@ -31,9 +33,25 @@ export async function staleFileEvidence(root: string, refs: string[], runtime: P
     const path = value.path ?? value.destination ?? (value.committed === true ? value.target : undefined), hash = value.hash ?? value.contentHash
     if (typeof path !== 'string' || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) continue
     const key = resolve(root, path), previous = paths.get(key), order = Number(ref.match(/(\d+)$/)?.[1] ?? 0)
-    paths.set(key, { hash: previous && previous.order > order ? previous.hash : hash, order: Math.max(previous?.order ?? 0, order), refs: [...(previous?.refs ?? []), ref] })
+    // A controller readback checks the delivery version. It cannot adopt a
+    // concurrent external edit as if the worker had produced those bytes.
+    const observed = effect.key?.startsWith('readback-') || effect.key?.startsWith('final-readback:')
+    paths.set(key, { hash: previous && (observed || previous.order > order) ? previous.hash : hash, order: Math.max(previous?.order ?? 0, order), refs: [...(previous?.refs ?? []), ref] })
   }
   const files = new FilesystemTool(root), stale: string[] = []
+  // Validate the entire manifest, including additions to a directory and corrections
+  // on excluded rows. A stale aggregate is never a cache hit or a current check.
+  for (const ref of new Set(refs)) {
+    const result=runtime.state.results.get(ref)
+    const producer=result?.producer?.kind==='effect'?runtime.state.effects.get(result.producer.id):undefined
+    const input=producer?.input
+    if(producer?.kind!=='tool'||producer.outcome?.status!=='succeeded'||!input||typeof input!=='object'||Array.isArray(input)||input.name!=='data.aggregate')continue
+    try {
+      const current=await aggregateFingerprint(await realpath(root),aggregateInput.parse(input.arguments))
+      const receipt=result?.value ?? result?.summary
+      if(!receipt||typeof receipt!=='object'||Array.isArray(receipt)||current!==receipt.inputHash)stale.push(ref)
+    } catch { stale.push(ref) }
+  }
   const checks = new Map<string, { ref: string; receipt: Record<string, any>; order: number; passed: boolean; value: any }>()
   for (const ref of [...refs].sort((a, b) => Number(a.match(/(\d+)$/)?.[1] ?? 0) - Number(b.match(/(\d+)$/)?.[1] ?? 0))) {
     if (checkRefs && !checkRefs.has(ref)) continue

@@ -103,19 +103,19 @@ for (const mode of ['current', 'external', 'paged'] as const) it(`checks actual 
     if (external) {
       expect(JSON.stringify(outcome)).toContain('EVIDENCE_CHANGED')
       expect(sourceFetches).toBe(1)
-      expect(plans).toBeGreaterThan(1)
-      expect(state.goalRecoveries).toBeGreaterThan(0)
-      expect(state.recoveryNoProgress).toBeGreaterThan(0)
-      expect(outcome?.blockers).toContainEqual(expect.objectContaining({ code: 'REVIEW_ATTEMPTS_EXHAUSTED' }))
+      expect(plans).toBe(1)
+      expect(state.goalRecoveries).toBe(0)
+      expect(state.budgetStopped).toBeUndefined()
+      expect(outcome?.blockers).not.toContainEqual(expect.objectContaining({ code: 'REVIEW_ATTEMPTS_EXHAUSTED' }))
       const invalidations = state.reliability.invalidations.filter((item: any) => item.code === 'EVIDENCE_CHANGED')
       expect(invalidations).toHaveLength(1)
-      expect(invalidations[0].refs.length).toBeGreaterThan(0)
+      expect(invalidations[0].refs.length).toBeGreaterThanOrEqual(2)
       for (const ref of invalidations[0].refs) {
         expect(state.reliability.excludedRefs).toContain(ref)
         expect(outcome?.evidenceRefs).not.toContain(ref)
       }
       expect(await readFile(join(cwd, 'report.md'), 'utf8')).toBe('Externally replaced after the audit started\n')
-      // The native freshness failure stays a typed blocker even after unchanged replans exhaust their reviews.
+      // The native freshness failure stays a typed blocker without unnecessary replans.
       expect(outcome?.blockers).toContainEqual(expect.objectContaining({ code: 'EVIDENCE_CHANGED', recovery: 'reverify-current-inputs' }))
     }
     else {

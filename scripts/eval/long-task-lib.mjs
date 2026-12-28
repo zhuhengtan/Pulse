@@ -34,7 +34,7 @@ export function transportErrorCode(error) {
 /** Stop a batch when transport or accounting cannot support a safe next sample. */
 export function evaluationBlockReason(result) {
   const code = result?.outcome?.error?.code ?? result?.error?.code ?? ''
-  const text = [code, result?.outcome?.text ?? '', ...(result?.taskOutcome?.criteria ?? []).map(c => c.rationale ?? ''), ...(result?.blockedReasons ?? [])].join('\n')
+  const text = [...(result?.blockedReasons ?? []), code, result?.outcome?.text ?? '', ...(result?.taskOutcome?.criteria ?? []).map(c => c.rationale ?? '')].join('\n')
   const provider = /PROVIDER_NETWORK_ERROR(?:[^\n]{0,100})|PROVIDER_HTTP_(?:401|403|429|5\d\d)/.exec(text)
   if (provider) return `provider_block: ${provider[0]}`
   if (result?.outerAttempts > 0 && (!result.usage || result.usage.budget?.unknown > 0 || ['inputTokens', 'outputTokens'].some(field => typeof result.usage[field] !== 'number' || result.usage.fieldCompleteness?.[field]?.status === 'partial' || result.usage.fieldCompleteness?.[field]?.status === 'unavailable'))) return 'unknown_usage_after_provider_attempt'

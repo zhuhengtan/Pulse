@@ -1,3 +1,4 @@
+import { workStoragePolicy } from '../packages/server/src/task-controller/contract.js'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -26,22 +27,29 @@ afterEach(async () => {
 async function directory() { const p = await mkdtemp(join(tmpdir(), 'pulse-continuous-')); directories.push(p); return p }
 const globalState = (r: PulseRuntime): any => { const agent = [...r.state.agents.values()][0]!; return agent.globalVersions.get(agent.latestGlobalVersion) }
 
-async function scenario(options: { rounds: number; version?: '56' | '57'; contextProtocolVersion?: 2; pause?: boolean; summariesInvalid?: number; category?: string }) {
+async function scenario(options: { rounds: number; partialReports?: boolean; batchSize?: number; version?: '56' | '57' | '58'; contextProtocolVersion?: 2; pause?: boolean; summariesInvalid?: number; category?: string }) {
   const dir = await directory(), ledgerPath = join(dir, 'model-budget.json')
   let ledger = await ModelAttemptBudget.open(ledgerPath, 256)
-  let runtime: PulseRuntime, reads = 0, writes = 0, summaries = 0, work = 0, reviews = 0
+  let runtime: PulseRuntime, modelCalls = 0, reads = 0, writes = 0, summaries = 0, work = 0, reviews = 0
+  const startMs=performance.now()
   const began = Date.now(), nativeTiming = process.platform === 'win32' && options.rounds === 100
   let ledgerMs = 0
-  const timing = (phase: string) => { if (nativeTiming) console.info('CONTINUOUS_TIMING ' + JSON.stringify({ phase, elapsedMs: Date.now() - began, reads, writes, summaries, work, used: ledger.used, ledgerMs, effects: runtime?.state.effects.size })) }
+  const profile = options.version === '58' && !!process.env.PULSE_OFFLINE_SOAK
+  const sample = (boundary:string) => {
+    if (profile) console.info('SOAK_PHASE',JSON.stringify({boundary,reads,used:ledger.used,ms:performance.now()-startMs,rss:process.memoryUsage().rss,heap:process.memoryUsage().heapUsed}))
+  }
+  const timing = (phase: string) => { if(phase!=='work')sample(phase); if (nativeTiming) console.info('CONTINUOUS_TIMING ' + JSON.stringify({ phase, elapsedMs: Date.now() - began, reads, writes, summaries, work, used: ledger.used, ledgerMs, effects: runtime?.state.effects.size })) }
   const owners = new Set<string>(), calls: string[] = []
   const stage = { id: 'deliver', kind: 'edit', goal: 'Read the required local fixtures and create result.txt', check: 'result.txt contains the requested result', criterionIds: ['result'], dependsOn: [] }
-  const program = buildTaskControllerProgram({ ...(options.contextProtocolVersion ? { contextProtocolVersion: options.contextProtocolVersion } : {}), version: options.version ?? '57', system: 'Offline scripted test', toolNames: ['fs.read', 'fs.write', 'ask.choice'], readOnlyToolNames: ['fs.read'], approvalMode: 'auto', maxTurns: 256, modelBudgetView: () => ledger.schedulingView() })
+  const program = buildTaskControllerProgram({ ...(options.contextProtocolVersion ? { contextProtocolVersion: options.contextProtocolVersion } : {}), ...(options.version === '58' ? { executionEfficiencyVersion:1 as const } : {}), version: options.version ?? '57', system: 'Offline scripted test', toolNames: ['fs.read', 'fs.write', 'ask.choice'], readOnlyToolNames: ['fs.read'], approvalMode: 'auto', maxTurns: 256, modelBudgetView: () => ledger.schedulingView() })
   const execute: EffectExecutor = async effect => {
+    if (effect.kind === 'llm') modelCalls++
     calls.push(effect.key ?? '')
-    if (calls.length > 350) throw new Error('SIMULATION_EFFECT_LIMIT')
+    if (calls.length > (options.batchSize ? 350 + options.rounds : 350)) throw new Error('SIMULATION_EFFECT_LIMIT')
     if (effect.kind === 'tool') {
       const input = effect.input as any
       if (input.name === 'fs.write') { writes++; return { value: { path: 'result.txt', hash: contentHash('delivered'), changed: true } } }
+      if (options.batchSize && input.arguments.path === 'result.txt') return { value: { path: 'result.txt', hash: contentHash('delivered'), content: 'delivered', offset: 0, nextOffset: null, truncated: false } }
       reads++
       return { value: { path: input.arguments.path, offset: input.arguments.offset ?? 0, nextOffset: null, hash: contentHash(input.arguments.path), content: `${options.category ?? 'source'} ${input.arguments.path} `.repeat(30) } }
     }
@@ -55,9 +63,13 @@ async function scenario(options: { rounds: number; version?: '56' | '57'; contex
     if (effect.key.startsWith('verify-stage')) { reviews++; return { value: { status: writes ? 'passed' : 'blocked', evidenceRefs: active.evidenceRefs.slice(-4), note: writes ? 'Delivered' : 'Missing deliverable' } } }
     if (effect.key.startsWith('verify-task')) { reviews++; return { value: { criteria: [{ criterionId: 'result', status: writes ? 'passed' : 'not_met', evidenceRefs: controller.tasks[0].evidenceRefs.slice(-4), rationale: writes ? 'Settled output' : 'No output' }] } } }
     owners.add(effect.ownerLaneId); work++
+    if (work===1 || work%25===0) sample('working')
     if (work === 1 || work % 10 === 0) timing('work')
     const call = (name: string, input: any) => ({ value: { text: '', finishReason: 'tool_calls', toolCalls: [{ name, input }] } })
+    if (options.partialReports && !writes && reads && reads < options.rounds && work % 2 === 0)
+      return {value:{text:'本批已经核对，剩余数据尚未完成汇总。',finishReason:'stop',toolCalls:[]}}
     if (options.pause && reads === 35 && ![...runtime.state.results.values()].some(r => (r.value as any)?.value === 'continue')) return call('ask.choice', { prompt: 'Continue this local fixture?', options: [{ label: 'Continue', value: 'continue' }, { label: 'Stop', value: 'stop' }] })
+    if (options.batchSize && reads < options.rounds) return { value: { text: '', finishReason: 'tool_calls', toolCalls: Array.from({ length: Math.min(options.batchSize, options.rounds - reads) }, (_, i) => ({ name: 'fs.read', input: { path: `fixtures/${reads+i}.txt` } })) } }
     if (reads < options.rounds) return call('fs.read', { path: `fixtures/${reads}.txt` })
     if (!writes) return call('fs.write', { path: 'result.txt', content: 'delivered' })
     return { value: { text: 'Delivered result.txt', finishReason: 'stop', toolCalls: [] } }
@@ -68,14 +80,18 @@ async function scenario(options: { rounds: number; version?: '56' | '57'; contex
     void pending.finally(() => executions.delete(pending)).catch(() => undefined)
     return pending
   }
-  const config = { builtinHumanEffects: true, effectExecutor: executor, historySoftTokens: 5000, historyHardTokens: 200_000 }
+  const config = { ...(options.batchSize ? { storagePolicy: workStoragePolicy } : {}), builtinHumanEffects: true, effectExecutor: executor, historySoftTokens: 5000, historyHardTokens: 200_000 }
   runtime = new PulseRuntime(config)
-  const { agentId } = runtime.createAgent({ goal: 'Read local fixtures and deliver result.txt', program, initialGlobal: { taskRecord: { schemaVersion: 1, runId: 'offline', objective: 'Read local fixtures and deliver result.txt', acceptanceCriteria: [{ id: 'result', description: 'Create result.txt after reading the required fixtures' }], status: 'in_progress', replanCount: 0, attempts: [], evidenceRefs: [], excludedRefs: [] } } })
+  const { agentId } = runtime.createAgent({ goal: 'Read local fixtures and deliver result.txt', program, initialGlobal: { taskRecord: { schemaVersion: 1, ...(options.batchSize ? { workPolicyVersion: 1 } : {}), runId: 'offline', objective: 'Read local fixtures and deliver result.txt', acceptanceCriteria: [{ id: 'result', description: 'Create result.txt after reading the required fixtures' }], status: 'in_progress', replanCount: 0, attempts: [], evidenceRefs: [], excludedRefs: [] } } })
   const session = runtime.start(agentId)
   sessions.push(session)
   const original = session.outcome()
   if (options.pause) {
-    await expect.poll(() => [...runtime.state.effects.values()].find(e => e.kind === 'human' && !e.outcome), { timeout: 60000 }).toBeTruthy()
+    // expect.poll retains its assertion callback until the entire test finishes.
+    // Wait on the actual unsettled effect without retaining a previous Runtime.
+    await vi.waitFor(() => {
+      if (![...runtime.state.effects.values()].some(e => e.kind === 'human' && !e.outcome)) throw Error('AWAITING_HUMAN_EFFECT')
+    }, { timeout: 60_000 })
     const pending = [...runtime.state.effects.values()].find(e => e.kind === 'human' && !e.outcome)!
     timing('export-start')
     const saved = runtime.exportPersistence(), used = ledger.used
@@ -90,10 +106,24 @@ async function scenario(options: { rounds: number; version?: '56' | '57'; contex
     await resumed.reply(pending.id, { value: 'continue' })
     const outcome = await resumed.outcome()
     await session.cancel('simulated process replacement'); await original
-    return { runtime, outcome, reads, writes, summaries, work, reviews, owners, calls, used: ledger.used }
+    return { runtime, outcome, reads, writes, summaries, work, reviews, owners, calls, modelCalls, used: ledger.used }
   }
-  return { runtime, outcome: await original, reads, writes, summaries, work, reviews, owners, calls, get used() { return ledger.used } }
+  return { runtime, outcome: await original, reads, writes, summaries, work, reviews, owners, calls, get modelCalls() { return modelCalls }, get used() { return ledger.used } }
 }
+
+it('settles 300 batched observations under one durable budget without duplicate writes', async () => {
+  const result = await scenario({ rounds: 300, batchSize: 3, contextProtocolVersion: 2 })
+  expect(result.outcome.status, JSON.stringify({reads:result.reads, writes:result.writes, used:result.used, error:result.outcome.error, last:result.calls.slice(-5)})).toBe('succeeded')
+  const outcome = globalState(result.runtime).taskOutcome
+  expect(outcome.status, JSON.stringify({ reads: result.reads, writes: result.writes, used: result.used, reason: outcome.criteria?.[0]?.rationale })).toBe('accepted')
+  expect(result.runtime.storagePolicy.snapshot().limits.maxTotalMemoryBytes).toBe(4_000_000)
+  expect(result.reads).toBe(300)
+  const paths = [...result.runtime.state.effects.values()].filter(e => e.kind === 'tool' && (e.input as any).name === 'fs.read').map(e => (e.input as any).arguments.path).filter(path => path.startsWith('fixtures/'))
+  expect(new Set(paths).size).toBe(300)
+  expect(result.writes).toBe(1)
+  expect(result.summaries).toBeGreaterThan(1)
+  expect(result.used).toBeLessThanOrEqual(256)
+}, 240000)
 
 it('runs 100 tool rounds across local checkpoints and multiple compactions on one lane', async () => {
   const result = await scenario({ rounds: 100 })
@@ -165,8 +195,66 @@ it('persists the current Host policy with isolated mock configuration', async ()
   const conversation = await host.createConversation(), run = await host.sendMessage(conversation.id, { text: 'Say hello' })
   await run.outcome()
   const input = JSON.parse(await readFile(join(dir, 'data', 'conversations', conversation.id, 'runs', run.id, 'input.json'), 'utf8'))
-  expect(input).toMatchObject({ controllerVersion: '58', taskControllerPolicy: 'continuous', provider: 'mock' })
+  expect(input).toMatchObject({ controllerVersion: '61', taskControllerPolicy: 'continuous', provider: 'mock' })
   await host.close()
-  expect(buildTaskControllerProgram({ system: '', toolNames: [], approvalMode: 'auto', maxTurns: 10 }).version).toBe('58')
+  expect(buildTaskControllerProgram({ system: '', toolNames: [], approvalMode: 'auto', maxTurns: 10 }).version).toBe('60')
   expect(() => new LocalHost({ taskControllerPolicy: 'invalid' as any })).toThrow('INVALID_TASK_CONTROLLER_POLICY')
+})
+
+// Explicit soak mode uses the same controller fixture and the same assertions on
+// each admission. Release each trial before taking the next memory sample.
+if (process.env.PULSE_OFFLINE_SOAK === '2h') it('sustains isolated controller work for two hours',async()=>{
+  const began=performance.now()
+  let trials=0, peak=0
+  do {
+    const run=await scenario({rounds:100,version:'58',contextProtocolVersion:2,pause:trials%2===1})
+    expect(run.outcome.status).toBe('succeeded')
+    expect(globalState(run.runtime).taskOutcome.status).toBe('accepted')
+    expect(run.used).toBe(run.modelCalls)
+    expect(run.reads).toBe(100)
+    expect(run.writes).toBe(1)
+    expect(run.summaries).toBeGreaterThan(1)
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+    await Promise.all(sessions.splice(0).map(s=>s.outcome()))
+    await Promise.allSettled([...executions])
+    expect(executions.size).toBe(0)
+    await Promise.all(directories.splice(0).map(p=>rm(p,{recursive:true,force:true})))
+    const mem=process.memoryUsage()
+    peak=Math.max(peak,mem.rss)
+    console.info('SOAK_SAMPLE',JSON.stringify({trial:++trials,elapsed:performance.now()-began,rss:mem.rss,heap:mem.heapUsed,external:mem.external,cpu:process.cpuUsage(),effects:run.runtime.state.effects.size,peak,used:run.used,summaries:run.summaries,resources:process.getActiveResourcesInfo().length}))
+  }while(performance.now()-began<7200000)
+  expect(trials).toBeGreaterThan(1)
+},7500000)
+
+it('retains all 300 unique observations on one v58 task with incremental context', async()=>{
+  const run=await scenario({rounds:300,version:'58',contextProtocolVersion:2,batchSize:3})
+  expect(run.outcome.status).toBe('succeeded')
+  expect(globalState(run.runtime).taskOutcome.status).toBe('accepted')
+  expect(run.writes).toBe(1)
+  expect(run.reads).toBe(300)
+  const paths=[...run.runtime.state.effects.values()].flatMap(e=>{
+    const arg=e.input as {name?:string;arguments?:{path?:string}}
+    const path=arg.arguments?.path
+    return arg.name==='fs.read'&&path?.startsWith('fixtures/')&&e.outcome?.status==='succeeded'?[path]:[]
+  })
+  expect(new Set(paths).size).toBe(300)
+  const readbacks = [...run.runtime.state.effects.values()].filter(e => {
+    const input = e.input as { name?: string; arguments?: { path?: string } }
+    return input.name === 'fs.read' && input.arguments?.path === 'result.txt' && e.outcome?.status === 'succeeded'
+  })
+  expect(readbacks).toHaveLength(1)
+  expect(run.summaries).toBeGreaterThan(1)
+  expect(run.used).toBeLessThanOrEqual(256)
+  expect(run.used).toBe(run.modelCalls)
+},240000)
+
+it('continues a real read batch in one attempt without verifying interim reports', async () => {
+  const run = await scenario({rounds:12,batchSize:3,partialReports:true,version:'58',contextProtocolVersion:2})
+  const state = globalState(run.runtime)
+  expect(state.taskOutcome.status).toBe('accepted')
+  expect(run.reads).toBe(12)
+  expect(run.writes).toBe(1)
+  expect(run.reviews).toBe(2)
+  expect(state.taskController.tasks[0].batchReadCount).toBe(9)
+  expect(state.taskController.tasks[0].attempts).toBe(1)
 })

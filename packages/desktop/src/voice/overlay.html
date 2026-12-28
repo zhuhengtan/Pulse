@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'"
+  />
+  <style>
+    :root {
+      color-scheme: light dark;
+    }
+    body {
+      font: 14px system-ui;
+      display: flex;
+      margin: 0 14px;
+      align-items: center;
+      height: 68px;
+      gap: 10px;
+      -webkit-app-region: drag;
+    }
+    i {
+      width: 10px;
+      height: 10px;
+      background: #24af80;
+      border-radius: 100%;
+    }
+    span {
+      flex: 1;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    button {
+      border: none;
+      border-radius: 9px;
+      padding: 10px;
+      cursor: pointer;
+      -webkit-app-region: no-drag;
+    }
+    button:last-child {
+      background: #bd3947;
+      color: white;
+    }
+  </style>
+  <i></i
+  ><span role="status">Pulse</span
+  ><button id="stop">停播</button
+  ><button id="end">结束</button>
+  <script src="overlay.js"></script>
+</html>

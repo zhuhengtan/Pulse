@@ -1,3 +1,4 @@
+import { SettingsDisclosure, SettingsStatus } from './SettingsKit.js'
 import { useEffect, useRef, useState } from 'react'
 import { Input, InputNumber, Switch } from 'antd'
 import { PulseButton, PulseSelect, PulseTextArea } from './PulseControls.js'
@@ -115,7 +116,7 @@ function GenerationTest({ kind, transport, blocked }: { kind: string; transport:
     } catch (e) { setError(controller.signal.aborted ? '已取消本地等待；远端取消状态见在途任务。' : pluginErrorText(e instanceof ApiError ? e.detail : undefined)) }
     finally { setBusy(false) }
   }
-  return <section className="config-entity"><h3>{kinds[kind]}试生成</h3><p>使用已保存配置，可能产生服务商费用。生成结果会保留为测试产物。</p><Input.TextArea aria-label={kinds[kind] + '测试提示词'} value={prompt} maxLength={20000} onChange={e => setPrompt(e.target.value)} /><div className="json-actions"><PulseButton disabled={blocked || busy || !prompt.trim()} onClick={() => void test()}>试生成{kinds[kind]}</PulseButton>{busy && <PulseButton onClick={() => abort.current?.abort()}>取消{kinds[kind]}试生成</PulseButton>}</div>{blocked && <small>请先开启插件和网络访问，并保存配置。</small>}{error && <p role="alert">{error}</p>}{result && <div role="status"><p>生成成功 · {result.bytes} 字节</p>{kind === 'image' ? <img src={preview} alt="测试生成图片" style={{ maxWidth: '100%' }} /> : kind === 'video' ? <video controls src={preview} style={{ maxWidth: '100%' }} /> : <audio controls src={preview} />}<a href={preview} download={'test-' + kind}>下载结果</a></div>}</section>
+  return <section className="config-entity"><h3>{kinds[kind]}试生成</h3><Input.TextArea aria-label={kinds[kind] + '测试提示词'} value={prompt} maxLength={20000} onChange={e => setPrompt(e.target.value)} /><p>使用已保存配置，可能产生服务商费用。生成结果会保留为测试产物。</p><div className="json-actions"><PulseButton disabled={blocked || busy || !prompt.trim()} onClick={() => void test()}>试生成{kinds[kind]}</PulseButton>{busy && <PulseButton onClick={() => abort.current?.abort()}>取消{kinds[kind]}试生成</PulseButton>}</div>{blocked && <small>请先开启插件和网络访问，并保存配置。</small>}{error && <p role="alert">{error}</p>}{result && <div role="status"><p>生成成功 · {result.bytes} 字节</p>{kind === 'image' ? <img src={preview} alt="测试生成图片" style={{ maxWidth: '100%' }} /> : kind === 'video' ? <video controls src={preview} style={{ maxWidth: '100%' }} /> : <audio controls src={preview} />}<a href={preview} download={'test-' + kind}>下载结果</a></div>}</section>
 }
 
 export interface HostPluginSurface { allowNetwork?: boolean; allowNetworkSource?: string; builtinPlugins?: Obj; pluginSources?: Record<string, string>; webSearch?: Obj; webSearchSource?: string }
@@ -128,20 +129,28 @@ export function BuiltinPlugins({ config, onChange, transport, dirty, networkOver
   const configuredNetwork = typeof config.allowNetwork === 'boolean' ? config.allowNetwork : host?.allowNetwork === true
   const effectiveNetwork = networkOverride === true || networkOverride === false ? networkOverride : configuredNetwork
   const searchConfig = { ...config, allowNetwork: effectiveNetwork, ...(config.webSearch ? {} : host?.webSearch ? { webSearch: host.webSearch } : {}) }
-  return <div className="specialized-editor"><div className="json-actions"><PulseButton onClick={()=>void validate()}>检查插件配置（不调用服务）</PulseButton></div>{check && <p role="status">{check}</p>}<p>开启后由 Pulse 按需使用；关闭后禁止后续调用。更改连接后，已提交请求继续使用原配置，新调用使用保存后的配置。直接改配置文件不会让已有请求继续访问网络；只有保存时明确选择等待完成或停止才会留下授权。</p>{networkOverride === true && <p role="status">当前进程被命令行或环境变量强制开启网络访问。配置显示关闭时，插件和新的网页读取仍然可用，直到去掉该强制并重启。</p>}{networkOverride === false && <p role="status">当前进程使用 --no-network，网络访问被强制关闭。配置里的开启不会生效，已有请求也不能继续查询或取消远端任务。</p>}{networkOverride == null && !effectiveNetwork && <p role="status">网络访问已关闭，包括本地生成服务。请到“网络”设置开启。已保存的“等待完成”或“停止”只作用于当时已存在的请求。</p>}{networkOverride == null && host?.allowNetworkSource === 'inherited' && typeof config.allowNetwork !== 'boolean' && <p role="status">网络访问继承自更早的主机配置。在这里关闭并保存会写入当前配置文件。</p>}
-    {Object.entries(pluginTitles).map(([id, title]) => {
+  return <div className="specialized-editor"><div className="json-actions"><PulseButton onClick={()=>void validate()}>检查插件配置（不调用服务）</PulseButton></div>{check && <p role="status">{check}</p>}<details><summary>插件使用与停用说明</summary><p>开启后由 Pulse 按需使用；关闭后禁止后续调用。更改连接后，已提交请求继续使用原配置，新调用使用保存后的配置。直接改配置文件不会让已有请求继续访问网络；只有保存时明确选择等待完成或停止才会留下授权。</p></details>{networkOverride === true && <p role="status">当前进程被命令行或环境变量强制开启网络访问。配置显示关闭时，插件和新的网页读取仍然可用，直到去掉该强制并重启。</p>}{networkOverride === false && <p role="status">当前进程使用 --no-network，网络访问被强制关闭。配置里的开启不会生效，已有请求也不能继续查询或取消远端任务。</p>}{networkOverride == null && !effectiveNetwork && <p role="status">网络访问已关闭，包括本地生成服务。请到“网络”设置开启。已保存的“等待完成”或“停止”只作用于当时已存在的请求。</p>}{networkOverride == null && host?.allowNetworkSource === 'inherited' && typeof config.allowNetwork !== 'boolean' && <p role="status">网络访问继承自更早的主机配置。在这里关闭并保存会写入当前配置文件。</p>}
+    <div className="sc-panel">    {Object.entries(pluginTitles).map(([id, title]) => {
       const explicit = Object.hasOwn(plugins, id) ? obj(plugins[id]) : undefined
       const entry = overlayEntry(obj(inheritedPlugins[id]), explicit)
       const enabled = id === 'web_search' ? entry.enabled !== false : entry.enabled === true
       const inherited = !explicit && host?.pluginSources?.[id] === 'inherited'
       const modes = id === 'audio_gen' ? Object.keys(kinds).filter(k => ['speech', 'music', 'sound'].includes(k) && obj(entry.modes)[k]) : [id === 'image_gen' ? 'image' : 'video']
-      return <section className="editor-section" key={id}><header className="editor-section-head"><div><h2>{title}</h2><small>{id} · {enabled ? !effectiveNetwork ? '网络已关闭' : id !== 'web_search' && (id === 'audio_gen' ? !modes.length : !entry.connection?.model && !entry.connection?.modelRef) ? '配置不完整' : '已开启' : '已关闭'}{inherited ? ' · 继承自更早的主机配置' : ''}</small></div><Switch aria-label={'启用' + title} checked={enabled} onChange={value => { const next: Obj = { ...entry, enabled: value }; if (value && !next.connection && ['image_gen', 'video_gen'].includes(id)) next.connection = { source: 'standalone', adapter: 'openai', baseURL: catalog[0]!.url }; update(id, next) }} /></header>
+      const state = enabled ? !effectiveNetwork ? '网络已关闭' : id !== 'web_search' && (id === 'audio_gen' ? !modes.length : !entry.connection?.model && !entry.connection?.modelRef) ? '配置不完整' : '已开启' : '已关闭'
+      return <div className="sc-plugin" key={id}>
+        <SettingsDisclosure id={id} label={title} caption={<SettingsStatus tone={state === '已开启' ? 'info' : enabled ? 'warn' : 'quiet'}>{state}{inherited ? ' · 继承自更早的主机配置' : ''}</SettingsStatus>}>
+          <small>{id}{!enabled ? ' · 启用后可配置服务' : ''}</small>
         {id === 'web_search' ? enabled && <WebSearchSettings embedded config={searchConfig} onChange={next => onChange({ ...config, webSearch: next.webSearch })} transport={transport} /> : enabled && <>
           {id === 'audio_gen' && <div className="json-actions">{['speech', 'music', 'sound'].map(kind => <label key={kind}><input type="checkbox" aria-label={'配置' + kinds[kind]} checked={Boolean(obj(entry.modes)[kind])} onChange={e => { const next = { ...obj(entry.modes) }; if (e.target.checked) next[kind] = { source: 'standalone', adapter: kind === 'sound' ? 'elevenlabs' : 'openai', baseURL: kind === 'sound' ? catalog[5]!.url : catalog[0]!.url }; else delete next[kind]; update(id, { ...entry, modes: next }) }} />{kinds[kind]}</label>)}</div>}
           {modes.map(kind => <div key={kind}><ConnectionEditor kind={kind} value={id === 'audio_gen' ? obj(obj(entry.modes)[kind]) : obj(entry.connection)} config={config} onChange={value => update(id, id === 'audio_gen' ? { ...entry, modes: { ...obj(entry.modes), [kind]: value } } : { ...entry, connection: value })} /><GenerationTest kind={kind} transport={transport} blocked={dirty || !effectiveNetwork} /></div>)}
         </>}
-      </section>
-    })}
-    <section className="editor-section"><h2>生成任务</h2><PulseButton onClick={refresh}>刷新生成任务</PulseButton>{jobs.slice(0, 20).map(job => <p key={job.id}>{pluginTitles[job.pluginId]} · {{ submitting: '正在提交', running: '生成中', succeeded: '已完成', failed: '失败', cancelled: '已停止', unknown: '提交状态不明' }[job.state as string] ?? job.state}{job.error ? ' · ' + pluginErrorText(job.error) : ''}{job.remoteCancellation ? ' · 远端取消：' + ({ requested: '已请求取消', unsupported: '服务不支持或无法确认', failed: '取消请求失败' }[job.remoteCancellation as string] ?? job.remoteCancellation) : ''}</p>)}{!jobs.length && <p>暂无生成任务。</p>}</section>
+        </SettingsDisclosure>
+        <Switch aria-label={'启用' + title} checked={enabled} onChange={value => { const next: Obj = { ...entry, enabled: value }; if (value && !next.connection && ['image_gen', 'video_gen'].includes(id)) next.connection = { source: 'standalone', adapter: 'openai', baseURL: catalog[0]!.url }; if (value) {
+          const panel = document.querySelector<HTMLDetailsElement>('.sc-plugin [data-setting="'+id+'"]')
+          if (panel) panel.open = true
+        }
+        update(id, next) }} /></div>
+    })}</div>
+    <SettingsDisclosure id="jobs" label="生成任务" caption={jobs.length+" 项"} expanded={jobs.some(job => ["submitting","running","unknown"].includes(job.state))}><PulseButton onClick={refresh}>刷新生成任务</PulseButton>{jobs.map(job => <p key={job.id}>{pluginTitles[job.pluginId]} · {{ submitting: '正在提交', running: '生成中', succeeded: '已完成', failed: '失败', cancelled: '已停止', unknown: '提交状态不明' }[job.state as string] ?? job.state}{job.error ? ' · ' + pluginErrorText(job.error) : ''}{job.remoteCancellation ? ' · 远端取消：' + ({ requested: '已请求取消', unsupported: '服务不支持或无法确认', failed: '取消请求失败' }[job.remoteCancellation as string] ?? job.remoteCancellation) : ''}</p>)}{!jobs.length && <p>暂无生成任务。</p>}</SettingsDisclosure>
   </div>
 }

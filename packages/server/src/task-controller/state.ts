@@ -1,7 +1,11 @@
+import { intentProposalSchema, type IntentProposal } from './intent.js'
+import {revisionEvent} from './revision.js'
+import { explicitEditIntent } from './contract.js'
+import { directiveSyntax, directiveText, namedPaths } from './source-contract.js'
 import { z } from 'zod'
 import { createHash } from 'node:crypto'
 import { namedVitestCheck } from '../vitest-check.js'
-import { failureSchema, recoveryAttemptSchema, failureFromNote, failureRecord, recoveryInstruction, type FailureRecord, type RecoveryAttempt } from './recovery.js'
+import { diagnoseRecovery, failureSchema, recoveryAttemptSchema, failureFromNote, failureRecord, recoveryInstruction, type FailureRecord, type RecoveryAttempt } from './recovery.js'
 import type { JsonValue } from '@hunterzhu/pulse-runtime'
 import { deliverySchema, type StageDelivery } from './delivery.js'
 import { sourceClaimAuditSchema, type SourceClaimAudit } from './source-claim-audit.js'
@@ -18,6 +22,14 @@ export const plannedTaskSchema = z.object({
   goal: z.string().min(1).max(700),
   criterionIds: z.array(z.string()).min(1),
   dependsOn: z.array(z.string()).max(8),
+  scope: z.object({ reads: z.array(z.string().min(1).max(512)).max(32), writes: z.array(z.string().min(1).max(512)).max(32) }).optional(),
+  corpus: z.object({ directory: z.string().min(1).max(256), criterionId: z.string(), quote: z.string().min(1).max(500),
+    accounting: z.object({ criterionId:z.string(), quote:z.string().min(1).max(500) }).optional(),
+    prefetchOnly: z.literal(true).optional() }).optional(),
+  groupedAggregation: z.object({
+    criterionId:z.string(), quote:z.string().min(1).max(500),
+    operation:z.enum(['sum','count','min','max','average']),
+  }).optional(),
   settledDependencies: z.array(z.string()).max(8).optional(),
   /** Stable identity shared by successive versions of one deliverable. */
   deliverableId: z.string().min(1).max(64).optional(),
@@ -26,6 +38,12 @@ export const plannedTaskSchema = z.object({
   check: z.string().min(1).max(500),
 })
 export const planSchema = z.object({ tasks: z.array(plannedTaskSchema).min(1).max(8) })
+export const arithmeticDeliverySchema = z.object({
+  kind:z.enum(['financial','difference']),
+  quote:z.string().min(1).max(256),
+  minuend:z.string(), subtrahend:z.string(), output:z.string(),
+})
+export type ArithmeticDelivery = z.infer<typeof arithmeticDeliverySchema>
 export const INVALIDATED_CHECK_CAPACITY = 1024
 export const CHECK_CAPACITY_KEY = 'CHECK_OBLIGATION_CAPACITY'
 const CHECK_KEY_LIMIT = 1000
@@ -79,8 +97,12 @@ export type PlannedTask = z.infer<typeof plannedTaskSchema>
 export interface ControlledTask extends PlannedTask {
   failure?: FailureRecord
   reviewStatus?: 'passed' | 'needs_work' | 'unavailable' | 'skipped'
+  sourceAccounting?: 'per_source' | 'selected_sources'
+  sourceCoverageGap?: { fingerprint: string; attempts: number }
+  arithmeticDelivery?: ArithmeticDelivery
   status: 'pending' | 'running' | 'verifying' | 'passed' | 'blocked'
   attempts: number
+  batchReadCount?: number
   executionSlices?: number
   nextAction?: string
   stopReason?: string
@@ -88,6 +110,7 @@ export interface ControlledTask extends PlannedTask {
   candidateRef?: string
   candidateAttempt?: number
   retainedArtifactVerification?: boolean
+  untested?: ('browser'|'build'|'integration'|'environment')[]
   correctionKind?: 'edit' | 'verify' | 'report'
   note?: string
   modelCalls?: number
@@ -107,12 +130,24 @@ export interface ControlledTask extends PlannedTask {
   ownerLaneId?: string
   delivery?: StageDelivery
   progress?: { hashes: string[]; processedCalls: number; noProgress: number; corrected?: boolean }
+  lastCorrection?: string
   hostCheckRefs?: Record<string, string>
 }
+export const recoveryDecisions = ['reuse-evidence','repair-citation','repair-answer','verify-only','repair-in-lane','replan-scope','stop-no-progress','stop-blocked'] as const
+export type RecoveryDecision = typeof recoveryDecisions[number]
+export function countRecovery(state:TaskControllerState, action:RecoveryDecision) {
+  const counts = state.recoveryDecisions ??= {}
+  counts[action] = (counts[action] ?? 0)+1
+}
 export interface TaskControllerState {
+  changes?: z.infer<typeof revisionEvent>[]
+  recoveryDecisions?: Partial<Record<RecoveryDecision,number>>
+  repairLedger?: Record<string,number>
+  recoveryScope?: string
   schemaVersion: 1
   reliability?: ReliabilityState
   recoveryMode?: 'work' | 'verify'
+  discoveryRef?: string
   evidenceIndex?: string[]
   evidenceKeys?: string[]
   recoveryAttempts?: RecoveryAttempt[]
@@ -127,7 +162,9 @@ export interface TaskControllerState {
   maxTurns: number
   goalRecoveries: number
   lastRecoveryKey?: string
+  providerStop?: string
   planErrors?: string[]
+  pendingIntentCorrection?: true | { question: string; path: string; sourceQuery?: true; checks?: IntentProposal['operations'] | undefined }
   verificationRetries?: Record<string, number>
   planReviewRepairs?: number
   planFeedbackRevisions?: number
@@ -139,6 +176,7 @@ export interface TaskControllerState {
   finalReviewErrors?: string[]
   /** Original checks whose evidence became stale. Only a real new check run (or proven superset) discharges each. */
   invalidatedChecks?: Array<{ key: string; toolArguments: JsonValue; criterionIds: string[]; afterOrder?: number }>
+  readbackAttempts?: string[]
   finalEvidenceReadbackAttempted?: boolean
   finalReview?: Array<{ criterionId: string; status: 'passed' | 'not_met' | 'unverifiable'; evidenceRefs: string[]; rationale: string }>
   acceptanceResults?: AcceptanceResult[]
@@ -156,13 +194,18 @@ export function initialController(maxTurns: number): TaskControllerState {
 const controlledTaskSchema = plannedTaskSchema.extend({
   failure: failureSchema.optional(),
   reviewStatus: z.enum(['passed', 'needs_work', 'unavailable', 'skipped']).optional(),
+  sourceAccounting: z.enum(['per_source', 'selected_sources']).optional(),
+  sourceCoverageGap: z.object({ fingerprint:z.string(), attempts:z.number().int().min(1).max(maxStageAttempts) }).optional(),
+  arithmeticDelivery: arithmeticDeliverySchema.optional(),
   status: z.enum(['pending', 'running', 'verifying', 'passed', 'blocked']),
   attempts: z.number().int().min(0).max(maxStageAttempts), evidenceRefs: z.array(z.string()),
+  batchReadCount: z.number().int().min(1).max(512).optional(),
   executionSlices: z.number().int().min(0).optional(), nextAction: z.string().optional(), stopReason: z.string().optional(),
   contextRefs: z.array(z.string()).max(128).optional(),
   approvalContextRefs: z.array(z.string()).max(128).optional(),
   candidateRef: z.string().optional(), candidateAttempt: z.number().int().min(1).max(maxStageAttempts).optional(), note: z.string().optional(),
   retainedArtifactVerification: z.boolean().optional(),
+  untested: z.array(z.enum(['browser','build','integration','environment'])).max(4).optional(),
   correctionKind: z.enum(['edit', 'verify', 'report']).optional(),
   investigationRounds: z.number().int().min(0).default(0), directedInvestigations: z.number().int().min(0).default(0), progressReviewed: z.boolean().default(false), lastInvestigationBatch: z.string().optional(),
   reasoningRecoveries: z.number().int().min(0).max(2).optional(), freshnessRecoveries: z.number().int().min(0).max(2).optional(), checkRerunRequests: z.number().int().min(0).max(2).optional(), checkRerunOwed: z.number().int().min(0).max(1024).optional(),
@@ -170,13 +213,18 @@ const controlledTaskSchema = plannedTaskSchema.extend({
   modelCalls: z.number().int().min(0).default(0),
   ownerLaneId: z.string().optional(), delivery: deliverySchema.optional(),
   progress: z.object({ hashes: z.array(z.string()).max(128), processedCalls: z.number().int().min(0), noProgress: z.number().int().min(0), corrected: z.boolean().optional() }).optional(),
+  lastCorrection:z.string().optional(),
   hostCheckRefs: z.record(z.string()).optional(),
 })
 const controllerSchema = z.object({
+  changes:z.array(revisionEvent).max(32).optional(),
+  repairLedger:z.record(z.string().regex(/^[0-9a-f]{64}$/),z.number().int().min(1).max(2)).optional(),
+  recoveryScope:z.string().optional(),
+  recoveryDecisions:z.record(z.enum(recoveryDecisions),z.number().int().nonnegative()).optional(),
   schemaVersion: z.literal(1), revision: z.number().int().positive(),
   reliability: z.object({
     excludedRefs: z.array(z.string()),
-    cycles: z.record(z.object({ seen: z.array(z.string()), processed: z.array(z.string()), noProgress: z.number().int().nonnegative(), phase: z.enum(['work', 'correct', 'alternative', 'blocked']) })),
+    cycles: z.record(z.object({ inspected: z.object({count:z.number().int().nonnegative(),digest:z.string()}).optional(), seen: z.array(z.string()), processed: z.array(z.string()), noProgress: z.number().int().nonnegative(), phase: z.enum(['work', 'correct', 'alternative', 'blocked']) })),
     freshness: z.record(z.number().int().nonnegative()),
     invalidations: z.array(z.object({ key: z.string(), code: z.string(), refs: z.array(z.string()), targets: z.array(z.string()), files: z.array(z.object({ path: z.string(), hash: z.string() })) })).default([]),
     environments: z.record(z.object({ methods: z.array(z.string()), refs: z.array(z.string()), reason: z.string() })),
@@ -185,11 +233,17 @@ const controllerSchema = z.object({
   // Task history is bounded by the cumulative provider budget; each plan still has at most eight stages.
   tasks: z.array(controlledTaskSchema).max(256), priorTasks: z.array(controlledTaskSchema).max(256),
   recoveryMode: z.enum(['work', 'verify']).optional(),
+  discoveryRef:z.string().optional(),
   evidenceIndex: z.array(z.string()).optional(), evidenceKeys: z.array(z.string()).optional(),
   recoveryAttempts: z.array(recoveryAttemptSchema).max(256).optional(), recoveryNoProgress: z.number().int().nonnegative().optional(),
   seenInputIds: z.array(z.string()), updates: z.array(z.string()), seenModelRefs: z.array(z.string()),
   usedTurns: z.number().int().min(0), maxTurns: z.number().int().min(4).max(256), goalRecoveries: z.number().int().min(0).max(maxGoalRecoveries).default(0), lastRecoveryKey: z.string().max(800).optional(), activeId: z.string().optional(), activeIds: z.array(z.string()).max(8).optional(),
+  providerStop: z.string().optional(),
   planErrors: z.array(z.string()).max(2).optional(),
+  pendingIntentCorrection: z.union([z.literal(true), z.object({
+    question: z.string().min(1).max(500), path: z.string().min(1).max(512), sourceQuery: z.literal(true).optional(),
+    checks: intentProposalSchema.shape.operations.refine(ops => ops.every(op => op.kind === 'verify' && op.check && op.level)).optional(),
+  }).strict()]).optional(),
   verificationRetries: z.record(z.number().int().min(0).max(2)).optional(),
   planReviewRepairs: z.number().int().min(0).max(2).optional(),
   planFeedbackRevisions: z.number().int().min(0).max(2).optional(),
@@ -200,6 +254,7 @@ const controllerSchema = z.object({
   finalReviewStatus: z.enum(['passed', 'needs_work', 'unavailable', 'skipped']).optional(),
   finalReviewErrors: z.array(z.string()).max(1).optional(),
   invalidatedChecks: z.array(z.object({ key: z.string(), toolArguments: z.any(), criterionIds: z.array(z.string()).max(64), afterOrder: z.number().int().min(0).optional() }).transform(item => ({ ...item, key: normalizeCheckKey(item.key, item.toolArguments) })).pipe(z.object({ key: z.string().max(1200), toolArguments: z.any(), criterionIds: z.array(z.string()).max(64), afterOrder: z.number().int().min(0).optional() }))).max(1024).optional(),
+  readbackAttempts: z.array(z.string()).max(32).optional(),
   finalEvidenceReadbackAttempted: z.boolean().optional(),
   finalReview: z.array(z.object({ criterionId: z.string(), status: z.enum(['passed', 'not_met', 'unverifiable']), evidenceRefs: z.array(z.string()), rationale: z.string() })).optional(),
   acceptanceResults: z.array(z.object({ id: z.string(), ref: z.string().optional(), status: z.enum(['passed', 'failed', 'unverifiable']), reason: z.string(), checks: z.array(z.object({ id: z.string(), passed: z.boolean(), detail: z.string().optional() })).optional() })).optional(),
@@ -224,6 +279,7 @@ export function normalizePlanCriterionIds(tasks: PlannedTask[], validCriterionId
 
   const numMap = new Map<string, string>()
   for (const id of validCriterionIds) {
+    if (id.startsWith('update-')) continue
     const match = id.match(/(\d+)$/)
     if (match && match[1]) {
       if (numMap.has(match[1])) {
@@ -241,7 +297,9 @@ export function normalizePlanCriterionIds(tasks: PlannedTask[], validCriterionId
     const lower = lowerMap.get(trimmed.toLowerCase())
     if (lower) return lower
 
-    if (validCriterionIds.length === 1 && (['all', '*', 'c1', 'crit-1', 'crit_1', 'criterion-1', 'criterion_1', '1', 'default'].includes(trimmed.toLowerCase()) || !trimmed.includes('-'))) {
+    // Revision IDs include a human receipt. A suffix is never that receipt.
+    if (trimmed.toLowerCase().startsWith('update-')) return raw
+    if (validCriterionIds.length === 1 && !validCriterionIds[0]!.startsWith('update-') && (['all', '*', 'c1', 'crit-1', 'crit_1', 'criterion-1', 'criterion_1', '1', 'default'].includes(trimmed.toLowerCase()) || !trimmed.includes('-'))) {
       return validCriterionIds[0]!
     }
 
@@ -258,6 +316,42 @@ export function normalizePlanCriterionIds(tasks: PlannedTask[], validCriterionId
     task.criterionIds = [...new Set(task.criterionIds.map(mapId))]
   }
   return tasks
+}
+
+// A generated recovery graph may repeat an obsolete review leaf. It is
+// neither evidence nor a new requirement. Remove it only when it is fully
+// outside the live contract and every real recovery target is still covered.
+// Mixed, referenced, writable or ambiguous stages must go through correction.
+export function currentRecoveryStages(tasks: PlannedTask[], unmet: readonly string[], live: readonly string[]): PlannedTask[] {
+  const known = new Set(live)
+  if (!unmet.length || unmet.some(id => !known.has(id)) || new Set(tasks.map(t => t.id)).size !== tasks.length) return tasks
+  const referenced = new Set(tasks.flatMap(t => [...t.dependsOn, ...(t.supersedes ?? []), ...(t.settledDependencies ?? [])]))
+  const current = tasks.filter(t => t.kind !== 'verify' || referenced.has(t.id) ||
+    t.scope?.writes.length || t.supersedes?.length || t.settledDependencies?.length ||
+    !t.criterionIds.length || !t.criterionIds.every(id => id.startsWith('update-') && !known.has(id)))
+  if (current.length === tasks.length) return tasks
+  const covered = new Set(current.flatMap(t => t.criterionIds))
+  return covered.size === unmet.length && unmet.every(id => covered.has(id)) ? current : tasks
+}
+
+/** A planner may use the declared deliverable's ID on an ordinary dependency.
+ * Resolve only a unique in-graph owner. Supersession and settlement-only edges
+ * keep their exact identity requirements. */
+export function resolvePlanDependencies(tasks: PlannedTask[]): PlannedTask[] {
+  const ids = new Set(tasks.map(task => task.id))
+  const owners = new Map<string, string[]>()
+  for (const task of tasks) {
+    if (!task.deliverableId) continue
+    owners.set(task.deliverableId, [...(owners.get(task.deliverableId) ?? []), task.id])
+  }
+  return tasks.map(task => ({
+    ...task,
+    dependsOn: [...new Set(task.dependsOn.map(id => {
+      if (ids.has(id) || task.settledDependencies?.includes(id)) return id
+      const owner = owners.get(id)
+      return owner?.length === 1 ? owner[0]! : id
+    }))]
+  }))
 }
 
 export function validatePlan(tasks: PlannedTask[], criterionIds: string[], originalContract?: string): void {
@@ -392,8 +486,32 @@ export function fitPlanToBudget(tasks: PlannedTask[], limit: number, anchored: r
 const TOOL_RUNNER = /\b(?:node|npm|pnpm|yarn|bun|pytest|cargo|vitest|jest|make|python3?|pip3?|ruby|gradle|mvn|dotnet|gcc|clang|tsc|eslint|ruff)\b|\bgo\s+test\b/i
 const WORKSPACE_FILE = /(?:^|[\s`'"(])(?:\.{1,2}\/|[\w.-]+\/)[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7}\b|\b(?!node\.js\b)[\w.-]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|go|rs|java|md|json|ya?ml|toml|css|html|vue|svelte|sh|sql|cpp|hpp|cs|rb|php|swift|kt|txt|lock|c|h)\b/i
 
+// A leading inspection qualifies its own clause. Preserve an independently
+// requested implementation later in the same stage, never an edit label alone.
+function mixedEditGoal(goal: string, actions: string[], kind?: PlannedTask['kind']): boolean {
+  if (kind !== 'edit' || /只读|仅分析|仅检查|仅审查|\bread[- ]only\b/i.test(goal)) return false
+  if (!actions.length) return false
+  return actions.some((clause, index) => {
+    const action = clause.replace(/^(?:(?:接着|随后|然后|再|仅可|仅|只|并|直接|先|同时|then\b|only\b)\s*)+/i, '')
+      .replace(/^在[^，。；\n]{1,35}(?:文件|模块|目录|路径)中/, '')
+    if (/^(?:写入|写出|生成|保存|创建|写)\s*\x60?[\w./-]+\.\w+\b/.test(action)) return true
+    if (!index || !/^(?:检查|核查|分析|查看|阅读|读取|定位|盘点|复现|inspect\b|read\b|locate\b|review\b)/i.test(actions[0]!.replace(/^(?:先|首先)/, ''))) return false
+    return /^(?:接入|实现|修复|新增|修改|重构|更新|创建|写入|写出|导出|补充|添加|(?:implement|modify|fix|refactor|add|write|create|update|patch)\b)(?!结果|情况|状态|记录|是否|方式|方案|路径|历史)/i.test(action) ||
+      /^(?:计算|派生|填充|设置|calculate\b|compute\b)\s*[a-zA-Z_$][\w$]*\b/i.test(action) && /返回|抛出|\b(?:return|throw)\b/i.test(goal)
+  })
+}
+
 /** A stage whose goal is to change code, not only to locate or inspect it. */
 export function stageRequiresFileChange(goal: string, check: string, kind?: PlannedTask['kind'], strictIntent = false, generalActions = false, executionIntent = false, preciseInspection = false, metadataIntent = false): boolean {
+  // Keep quoted paths as opaque operands throughout classification,
+  // including the compatibility checks after mixedEditGoal.
+  const syntax = metadataIntent ? directiveSyntax(goal) : undefined
+  if (syntax) {
+    goal = syntax.text
+    check = directiveText(check)
+  }
+  const intent = syntax ? explicitEditIntent(goal, syntax) : undefined
+  if (intent !== undefined) return intent
   // Dependency/import restrictions do not make a requested implementation read-only.
   const text = metadataIntent ? `${goal}\n${check}`.replace(/(?:无新增|不(?:引入|新增|添加))(?:任何)?\s*(?:import\b|依赖)|\b(?:without|no)\s+(?:adding\s+|new\s+)?(?:dependencies|imports)\b/gi, '') : `${goal}\n${check}`
   // A planner's edit label can describe GUI state, not a filesystem mutation.
@@ -403,6 +521,7 @@ export function stageRequiresFileChange(goal: string, check: string, kind?: Plan
   if (generalActions && /浏览器|界面|页面|窗口|鼠标|键盘|\b(?:browser|computer|automation|GUI|UI)\b/i.test(text) && !WORKSPACE_FILE.test(subject) && !/(?:创建|修改|修复|实现|写入|新增)[^。；\n]{0,30}(?:代码|文件|脚本|组件)|\b(?:create|modify|fix|implement|write|add)\b[^.;\n]{0,40}\b(?:code|file|script|component)s?\b/i.test(subject)) return false
   const readOnly = /只读|仅(?:审查|分析|检查)|(?:不要|不得|禁止|无需|不允许|不需要|不|未)(?:修改|改动|编辑|创建|新增|修复)|(?:不要|不得|禁止|无需|不允许|不需要|不|未)写入(?:文件|代码)|(?:无|没有)(?:需|须)?(?:修改|改动|编辑|创建|新增|修复|写入)|\bread[- ]only\b|\b(?:do not|don't|must not|never|without|no)\s+(?:(?:any|file|code)\s+)*(?:modif\w*|edit\w*|chang\w*|writ\w*|creat\w*|add\w*|fix\w*)/i
   if (readOnly.test(text)) return false
+  if (syntax && mixedEditGoal(goal, syntax.actions, kind)) return true
   // Paths and identifiers are evidence scope, never verbs (run.mjs, test_helpers).
   const prose = goal.replace(/(?:[\w.@-]+[\/\\])*[\w.@-]+\.[\w.-]+|\b\w*[_$]\w*\b/g, ' ')
   // A verifier can mention "the edit" or "创建路径" as the object of its
@@ -455,21 +574,42 @@ export function normalizeStageKinds(tasks: PlannedTask[], strictIntent = false, 
 }
 
 /** Merge pure discovery with dependent repairs, preserving checks and the DAG. */
-export function mergePreparatoryStages(tasks: PlannedTask[], options: { preserveParallel?: boolean; allowFailureBaseline?: boolean } = {}): PlannedTask[] {
+export function mergePreparatoryStages(tasks: PlannedTask[], options: { preserveParallel?: boolean; allowFailureBaseline?: boolean; reproduceBeforeRepair?: boolean } = {}): PlannedTask[] {
   let result = tasks.map(t => ({ ...t, dependsOn: [...t.dependsOn] }))
   for (const prep of [...result]) {
-    if ((prep as ControlledTask).retainedArtifactVerification || prep.kind === 'edit' || !/^\s*(?:读取|阅读|调查|检查|确认范围|read\b|inspect\b|investigate\b)/i.test(prep.goal)) continue
+    if (!result.some(stage => stage.id === prep.id)) continue
+    const users = result.filter(t => t.dependsOn.includes(prep.id))
+    // A draft of a file belongs with its only declared writer. Keep explicit
+    // empty write scopes and do not merge shared inputs or independent gates.
+    const scope = prep.scope
+    const targets = scope && !scope.writes.length
+      ? namedPaths(prep.goal).filter(path => !scope.reads.includes(path))
+      : []
+    const draftsForWriter = targets.length > 0 && users.length === 1 &&
+      targets.every(path => users[0]?.scope?.writes.includes(path))
+    // "修改前" may be classified as an edit verb. Keep an explicitly
+    // requested red/green pair in one owner so only the fresh test can pass.
+    const beforeFix = options.reproduceBeforeRepair && !prep.scope?.writes.length &&
+      /(?:修复|修改|更改|改动)前|先.{0,48}复现|\bbefore (?:the )?(?:fix|edit)|\bpre[- ]fix/i.test(prep.goal) &&
+      /复现|基线|\breproduce|\bbaseline/i.test(prep.goal) &&
+      !/(?:写入|创建|删除|修复(?!前)|修改(?!前)|\b(?:write|create|delete|implement)\b)/i.test(prep.goal)
+    if ((prep as ControlledTask).retainedArtifactVerification || !beforeFix && !draftsForWriter && (prep.kind === 'edit' || !/^\s*(?:读取|阅读|调查|检查|确认范围|read\b|inspect\b|investigate\b)/i.test(prep.goal))) continue
     const text = prep.goal + '\n' + prep.check
-    const failureBaseline = options.allowFailureBaseline && /复现.{0,30}(?:失败|崩溃|错误)|(?:baseline|reproduce).{0,40}(?:fail|crash|error)/i.test(text)
+    const failureBaseline = beforeFix || options.allowFailureBaseline && /复现.{0,30}(?:失败|崩溃|错误)|(?:baseline|reproduce).{0,40}(?:fail|crash|error)/i.test(text)
     if (/报告|文档|审批|批准|用户确认|必须.{0,10}通过|report|document|approval|approve|ask|human|user|must.{0,10}pass/i.test(text) || TOOL_RUNNER.test(text) && !failureBaseline) continue
     if (failureBaseline && /退出码\s*(?:[:=]|必须为)?\s*0|exit(?: code)?\s*(?:[:=]|must be)?\s*0|all tests pass/i.test(text)) continue
-    const users = result.filter(t => t.dependsOn.includes(prep.id))
+    if (beforeFix && (users.length !== 1 || !/(?:验证|复测|测试|回归|test|verify)/i.test(users[0]!.goal + ' ' + users[0]!.check))) continue
     if (!users.length || options.preserveParallel && users.length > 1 || users.some(t => t.kind !== 'edit' || t.dependsOn.length !== 1)) continue
     const combined = [prep, ...users], ids = new Set(combined.map(t => t.id))
     if (result.some(t => t.settledDependencies?.some(id => ids.has(id)))) continue
     const goal = combined.map(t => t.goal).join('; '), check = combined.map(t => t.check).join('; ')
     if (goal.length > 700 || check.length > 500 || new Set(combined.flatMap(t => t.criterionIds)).size > 32 || prep.dependsOn.some(id => ids.has(id)) || replacementBlocksMixedIdentity(combined, result)) continue
     const owner = users[0]!
+    if ((beforeFix || draftsForWriter) && prep.scope && owner.scope) {
+      const reads = [...new Set([...prep.scope.reads, ...owner.scope.reads])]
+      if (reads.length > 32) continue
+      owner.scope = { ...owner.scope, reads }
+    }
     owner.goal = goal; owner.check = check
     owner.criterionIds = [...new Set(combined.flatMap(t => t.criterionIds))]
     owner.dependsOn = [...prep.dependsOn]
@@ -477,6 +617,25 @@ export function mergePreparatoryStages(tasks: PlannedTask[], options: { preserve
     result = result.filter(t => t.id === owner.id || !ids.has(t.id)).map(t => ({ ...t, dependsOn: [...new Set(t.dependsOn.map(id => ids.has(id) ? owner.id : id))], ...(t.supersedes ? { supersedes: [...new Set(t.supersedes.map(id => ids.has(id) ? owner.id : id))].filter(id => id !== t.id) } : {}) }))
   }
   return result
+}
+
+/** Only a fresh, single-owner plan may fold a text-only handoff. Its
+ * obligations become part of both the worker and the independent review. */
+export function mergeAnswerStage(tasks: PlannedTask[], objective: string): PlannedTask[] {
+  if (tasks.length!==2 || /并行|并发|分阶段|单独|独立|审批|批准|确认后|逐步|分别报告|\b(?:parallel|separate|independent|approval|confirm|stages)\b/i.test(objective)) return tasks
+  const answer = tasks.find(t=>t.dependsOn.length===1)
+  const owner = tasks.find(t=>t.id===answer?.dependsOn[0])
+  if (!answer || !owner || owner.id===answer.id || owner.dependsOn.length || owner.kind!=='edit' || !['verify','analyze'].includes(answer.kind ?? '') ||
+      answer.deliverableId || !answer.scope || answer.scope.reads.length || answer.scope.writes.length ||
+      tasks.some(t=>t.settledDependencies?.length || t.supersedes?.length || 'status' in t || 'retainedArtifactVerification' in t)) return tasks
+  const action = (answer.goal+'\n'+answer.check).replace(/不(?:再|额外)?(?:运行|执行)命令/g,'')
+  if (!/答复|回复|解释|说明|报告|总结|\b(?:reply|answer|explain|report|summarize)\b/i.test(answer.goal) ||
+      !/根据|依据|基于|已有|已保存|复用|\b(?:using|from|based on|existing)\b/i.test(action) ||
+      TOOL_RUNNER.test(action) || WORKSPACE_FILE.test(action) ||
+      /读取|回读|查找|查询|核验|核对|检查|联网|提交|发布|校验|重试|运行|执行|重跑|创建|写入|保存到|删除|必须通过|确认|审批|批准|验证|调查|复测|复跑|另行|单独|独立|\b(?:read|check|verify|run|execute|test|deploy|ask|approve|write|publish|create|inspect)\b/i.test(action)) return tasks
+  const goal = owner.goal+'; '+answer.goal, check = owner.check+'; '+answer.check
+  const criterionIds = [...new Set([...owner.criterionIds,...answer.criterionIds])]
+  return goal.length<=700 && check.length<=500 && criterionIds.length<=32 ? [{...owner,goal,check,criterionIds}] : tasks
 }
 
 /** Keep routine checks with their implementing stage instead of asking a new
@@ -589,15 +748,24 @@ export function unrepairedEvidenceFailure(state: TaskControllerState | undefined
   return current
 }
 function recoveryProgressKey(state: TaskControllerState): string {
-  return JSON.stringify([...new Set(state.evidenceKeys ?? [])].sort())
+  return createHash('sha256').update(JSON.stringify([state.recoveryScope, [...new Set(state.evidenceKeys ?? [])].sort()])).digest('hex')
+}
+// A fresh reference, revised plan wording or new stage id is not a change
+// of method. At most one alternative for the same unmet requirement and facts.
+export function recoveryBlocked(state:TaskControllerState) {
+  if (!state.recoveryAttempts?.length) return false
+  const key = recoveryProgressKey(state)
+  // Alternating between two unresolved scopes must not reset the limit.
+  // Permit one distinct cause for unchanged evidence, never the same one.
+  const matching = state.recoveryAttempts.filter(attempt => attempt.progressKey === key)
+  const current = new Set(recoveryFailures(state).map(f => f.code+'|'+f.action))
+  return matching.length >= 2 || matching.some(a => a.failures.some(f => current.has(f.code+'|'+f.action)))
 }
 export function unmetGoalCanChangeApproach(state: TaskControllerState, options?: { enforceTurnBudget?: boolean; recoverFinalReview?: boolean }): boolean {
   if (state.reliability && (Object.values(state.reliability.cycles).some(cycle => cycle.phase === 'blocked') || Object.values(state.reliability.environments).some(block => block.refs.length >= 2))) return false
   if (state.budgetStopped || state.actualBudget?.workAllowed === false || state.actualBudget && state.actualBudget.used >= state.actualBudget.limit - 2) return false
   if (options?.enforceTurnBudget !== false && state.usedTurns >= state.maxTurns - 2) return false
-  const previous = state.recoveryAttempts?.at(-1)
-  const stagnant = previous && previous.progressKey === recoveryProgressKey(state) ? (state.recoveryNoProgress ?? 0) + 1 : 0
-  if (stagnant >= 8 || state.goalRecoveries >= maxGoalRecoveries) return false
+  if (state.goalRecoveries >= maxGoalRecoveries || recoveryBlocked(state)) return false
   const failures = recoveryFailures(state)
   if (!failures.length || failures.some(f => !f.recoverable)) return false
   return state.tasks.some(t => t.status !== 'passed') || options?.recoverFinalReview === true
@@ -617,12 +785,16 @@ export function recoverUnmetGoal(state: TaskControllerState, options?: { recover
   state.recoveryNoProgress = changed ? 0 : (state.recoveryNoProgress ?? 0) + 1
   state.goalRecoveries += 1
   if (state.planFeedbackPending) state.planReviewRepairs = 0
-  state.recoveryAttempts = [...(state.recoveryAttempts ?? []), { id: state.goalRecoveries, failures, progressKey, result: 'pending' }]
+  const diagnosis = diagnoseRecovery(state.recoveryAttempts ?? [], failures, progressKey)
+  state.recoveryAttempts = [...(state.recoveryAttempts ?? []), { id: state.goalRecoveries, failures, progressKey, diagnosis, result: 'pending' }]
   state.lastRecoveryKey = JSON.stringify(failures.map(f => f.code)).slice(0, 800)
   const passed = state.tasks.filter((task) => task.status === 'passed')
   const unmet = state.tasks.filter((task) => task.status !== 'passed')
   state.priorTasks = [...state.priorTasks, ...unmet].slice(-256)
-  state.updates = [...state.updates, recoveryInstruction(failures) + '\n' + summary].slice(-8)
+  const redirect = diagnosis?.changeMethod
+    ? 'Same failure without new evidence. Discard the prior hypothesis. Obtain a discriminating observation before retrying. ' + JSON.stringify(diagnosis) + '\n'
+    : ''
+  state.updates = [...state.updates, redirect + recoveryInstruction(failures) + '\n' + summary].slice(-8)
   state.tasks = passed
   state.recoveryCriterionIds = [...new Set([
     ...unmet.flatMap((task) => task.criterionIds),
@@ -633,6 +805,7 @@ export function recoverUnmetGoal(state: TaskControllerState, options?: { recover
   delete state.activeIds
   delete state.finalReview
   delete state.planErrors
+  delete state.pendingIntentCorrection
   delete state.finalReviewErrors
   delete state.finalReviewStatus
   state.verificationRetries = {}
@@ -658,7 +831,7 @@ export function nextTask(state: TaskControllerState): ControlledTask | undefined
 export function reviseController(state: TaskControllerState, inputs: Array<{ id: string; text: string }>): TaskControllerState {
   const fresh = inputs.filter((input) => !state.seenInputIds.includes(input.id))
   if (!fresh.length) return state
-  const { activeId: _activeId, activeIds: _activeIds, finalReview: _review, planErrors: _planErrors, recoveryCriterionIds: _recovery, ...rest } = state
+  const { activeId: _activeId, activeIds: _activeIds, finalReview: _review, planErrors: _planErrors, pendingIntentCorrection: _correction, recoveryCriterionIds: _recovery, ...rest } = state
   return { ...rest, revision: state.revision + 1,
     priorTasks: [...state.priorTasks, ...state.tasks].slice(-32), tasks: [],
     seenInputIds: [...state.seenInputIds, ...fresh.map((input) => input.id)],

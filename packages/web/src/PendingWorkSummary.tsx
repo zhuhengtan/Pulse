@@ -8,6 +8,7 @@ export function PendingWorkSummary({ items, onLocate }: { items: PendingInteract
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     if (!items.length) return
+    setNow(Date.now())
     const timer = window.setInterval(() => setNow(Date.now()), 30_000)
     return () => window.clearInterval(timer)
   }, [items.length])

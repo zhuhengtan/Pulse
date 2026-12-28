@@ -64,7 +64,9 @@ try {
   const draft = '热更新验收：刷新后保留这条草稿';
   await page.locator('[contenteditable=true]').fill(draft);
   const generations = [];
-  for (const version of ['0.8.1', '0.8.2']) {
+  const current = (await server.updates.status()).frontendVersion
+  const major = Number((current ?? '0.0.0').split('.')[0]) + 1
+  for (const version of [`${major}.0.1`, `${major}.0.2`]) {
     const destination = join(temporary, version); await mkdir(destination);
     const ref = await packComponent({ component: 'frontend', source: fileURLToPath(new URL('../../packages/web/dist', import.meta.url)), destination, version, baseUrl, keyId, privateKey: key });
     for (const name of await readdir(destination)) content.set('/' + name, await readFile(join(destination, name)));

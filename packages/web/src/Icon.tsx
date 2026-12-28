@@ -1,5 +1,13 @@
 import type { CSSProperties, ComponentType } from 'react'
 import {
+  SkinOutlined,
+  BranchesOutlined,
+  ApiOutlined,
+  MobileOutlined,
+  ControlOutlined,
+  CodeOutlined,
+  DesktopOutlined,
+  CloudServerOutlined,
   PushpinOutlined,
   ArrowLeftOutlined,
   ArrowUpOutlined,
@@ -54,6 +62,8 @@ function RightPanel({ className = '', style }: { className?: string; style?: CSS
 }
 
 const icons = {
+  desktop: DesktopOutlined,
+  server: CloudServerOutlined,
   pin: PushpinOutlined,
   message: MessageOutlined,
   up: ArrowUpOutlined,
@@ -77,6 +87,12 @@ const icons = {
   chevron: RightOutlined,
   'chevron-rounded': RoundedChevron,
   terminal: ThunderboltOutlined,
+  code: CodeOutlined,
+  palette: SkinOutlined,
+  routes: BranchesOutlined,
+  plugin: ApiOutlined,
+  mobile: MobileOutlined,
+  control: ControlOutlined,
   file: FileOutlined,
   edit: EditOutlined,
   web: GlobalOutlined,

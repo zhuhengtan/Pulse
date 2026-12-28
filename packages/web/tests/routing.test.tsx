@@ -1,3 +1,4 @@
+import { testUpdatePlan } from './fixtures/update-plan.js'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryRouter, RouterProvider } from 'react-router'
@@ -199,9 +200,10 @@ describe('explicit URL navigation', () => {
   it('opens legacy component versions directly in the merged software update page', async () => {
     const fixture = routingFixture(), request = fixture.transport.request
     fixture.transport.request = async (path, init) => path === '/api/updates'
-      ? Response.json({ frontend: 'bundled', running: { backend: '0.8.0' }, modules: [{ title: 'Data', name: '@hunterzhu/pulse-data', version: '0.8.0' }] })
+      ? Response.json({ frontend: 'bundled', plan:testUpdatePlan(), running: { backend: '0.8.0' }, modules: [{ title: 'Data', name: '@hunterzhu/pulse-data', version: '0.8.0' }] })
       : request(path, init)
     const view = show('/settings/versions', fixture)
+    fireEvent.click(await screen.findByText('内部模块与运行环境'))
     await screen.findByText('@hunterzhu/pulse-data')
     expect(screen.queryByText('页面不存在')).toBeNull()
     expect(screen.queryByRole('button', { name: '前往软件更新' })).toBeNull()

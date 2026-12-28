@@ -179,6 +179,9 @@ describe('host task admission', () => {
     const restarted = new HostTaskAdmissionStore({ directory }); stores.push(restarted)
     expect(restarted.get('running')?.status).toBe('running')
     restarted.reconcileOwner('owner')
+    const reviewed = restarted.get('running')!
+    restarted.reconcileOwner('owner')
+    expect(restarted.get('running')).toEqual(reviewed)
     expect(restarted.get('running')?.status).toBe('quarantined'); expect(restarted.get('queued')?.status).toBe('interrupted'); expect(restarted.get('other')?.status).toBe('queued')
     expect(restarted.snapshot().occupied).toBe(1)
   })

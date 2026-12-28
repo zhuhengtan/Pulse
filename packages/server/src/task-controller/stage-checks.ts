@@ -1,3 +1,4 @@
+import { invalidTestReport, testCommand } from './coverage.js'
 import type { JsonValue, StepContext } from '@hunterzhu/pulse-runtime'
 import { contentHash } from '@hunterzhu/pulse-runtime'
 import type { TaskRecord } from '../task.js'
@@ -47,6 +48,9 @@ export function verificationProblem(invocation: Invocation | undefined, value: J
   if (failed && /listen\s+(?:EPERM|EACCES)|(?:EPERM|EACCES).*chmod/i.test(stderr + '\n' + stdout)) return { code: 'CHECK_ENVIRONMENT_BLOCKED', reason: `${label}: the test process could not bind a local listener or set required filesystem permissions.` }
   if (browser && /(?:SingletonLock|sandbox|launch|crashpad).{0,100}(?:operation not permitted|permission denied|failed)|(?:failed|permission denied).{0,100}(?:SingletonLock|sandbox|browser launch)/i.test(stderr) && !stdout.trim()) return { code: 'CHECK_ENVIRONMENT_BLOCKED', reason: 'Browser launch was blocked by the execution environment and produced no measurements.' }
   if (failed) return { code: 'CHECK_FAILED', reason: `${label}: ${body?.timedOut === true ? 'timed out' : body?.aborted === true ? 'aborted' : typeof body?.code === 'number' ? `exit ${body.code}` : 'execution failed'}.` }
+  if (invocation && (invocation.args.includes('--test') || testCommand([label, ...invocation.args])) &&
+      invalidTestReport(stdout + '\n' + stderr))
+    return { code: 'CHECK_EVIDENCE_MISSING', reason: 'Test summary contains no passing tests or reports failed or cancelled tests.' }
   if (browser && !/\b[1-9]\d*\s+passed\b|"(?:checks|measurements|assertions)"\s*:\s*(?:\[\s*[^\]\s]|\{\s*")/i.test(stdout)) return { code: 'CHECK_EVIDENCE_MISSING', reason: 'The browser command produced no test or measurement output.' }
   return undefined
 }

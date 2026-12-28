@@ -76,8 +76,19 @@ export const ComposerRules = Extension.create({
 const bubbleOptions = { placement: 'top' as const, offset: 10, flip: true, shift: { padding: 12 } }
 export function ComposerBubbleMenu({ editor }: { editor: Editor }) {
   const [, refresh] = useState(0), [linkOpen, setLinkOpen] = useState(false), [url, setUrl] = useState(''), [error, setError] = useState('')
-  const [savedRange, setSavedRange] = useState<{ from: number; to: number }>()
-  const openLink = () => { setSavedRange({ from: editor.state.selection.from, to: editor.state.selection.to }); setUrl(String(editor.getAttributes('link').href ?? '')); setError(''); setLinkOpen(true) }
+  const [savedRange, setSavedRange] = useState<{ from: number; to: number; doc: PMNode; linkActive: boolean }>()
+  const captureRange = () => {
+    const { doc, selection: { from, to } } = editor.state
+    return { from, to, doc }
+  }
+  const openLink = () => {
+    if (!editor.isEditable) return
+    setSavedRange({ ...captureRange(), linkActive: editor.isActive('link') })
+    setUrl(String(editor.getAttributes('link').href ?? ''))
+    setError('')
+    setLinkOpen(true)
+  }
+  const closeLink = () => { setSavedRange(undefined); setLinkOpen(false) }
   useEffect(() => {
     const update = ({ transaction }: { transaction: Transaction }) => { if (transaction.docChanged || transaction.selectionSet || transaction.storedMarksSet) refresh(value => value + 1) }
     editor.on('transaction', update)
@@ -92,11 +103,13 @@ export function ComposerBubbleMenu({ editor }: { editor: Editor }) {
     return () => { editor.off('transaction', update); editor.off('mount', bind); dom?.removeEventListener('pulse-edit-link', openLink) }
   }, [editor])
   const shouldShow = useCallback(({ state }: { state: EditorState }) => editor.isEditable && !state.selection.empty && state.selection.$from.parent.type.name !== 'codeBlock' && !linkOpen, [editor, linkOpen])
-  const formatRange = useRef<{ from: number; to: number } | undefined>(undefined)
+  const formatRange = useRef<ReturnType<typeof captureRange> | undefined>(undefined)
   const format = (kind: string) => {
-    const chain = editor.chain().focus()
-    if (formatRange.current) chain.setTextSelection(formatRange.current)
+    const range = formatRange.current
     formatRange.current = undefined
+    if (range && range.doc !== editor.state.doc) return
+    const chain = editor.chain().focus()
+    if (range) chain.setTextSelection(range)
     if (kind === 'paragraph') chain.setParagraph().unsetBlockquote()
     else if (/^h[123]$/.test(kind)) chain.toggleHeading({ level: Number(kind[1]) as 1 | 2 | 3 })
     else if (kind === 'bulletList') chain.toggleBulletList()
@@ -115,22 +128,24 @@ export function ComposerBubbleMenu({ editor }: { editor: Editor }) {
         <button type="button" title="链接 · Cmd/Ctrl+K" aria-label="添加或编辑链接" aria-pressed={editor.isActive('link')} onClick={openLink}><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7 .1l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7-.1l-3 3a5 5 0 0 0 7 7l2-2"/></svg></button>
         <button type="button" title="粗体 · Cmd/Ctrl+B" aria-label="粗体" aria-pressed={editor.isActive('bold')} onClick={() => editor.chain().focus().toggleBold().run()}><b>B</b></button>
         <button type="button" title="斜体 · Cmd/Ctrl+I" aria-label="斜体" aria-pressed={editor.isActive('italic')} onClick={() => editor.chain().focus().toggleItalic().run()}><i>I</i></button>
-        <PulseSelect aria-label="段落与列表格式" className="composer-format-select" value={active} showSearch={false} onOpenChange={open => { if (open) formatRange.current = { from: editor.state.selection.from, to: editor.state.selection.to } }} onChange={format}>
+        <PulseSelect aria-label="段落与列表格式" className="composer-format-select" value={active} showSearch={false} onOpenChange={open => { if (open) formatRange.current = captureRange() }} onChange={format}>
           <option value="paragraph">正文</option><option value="h1">标题 1</option><option value="h2">标题 2</option><option value="h3">标题 3</option><option value="orderedList">编号列表</option><option value="bulletList">项目符号</option><option value="blockquote">引用</option><option value="strike">删除线</option><option value="code">行内代码</option><option value="codeBlock">代码块</option><option value="clear">清除格式</option>
         </PulseSelect>
       </div>
     </BubbleMenu>
-    {linkOpen && <div className="composer-link-dialog" role="dialog" aria-label="编辑链接" onKeyDown={event => { event.stopPropagation(); if (event.key === 'Escape') { setLinkOpen(false); editor.commands.focus() } }}>
+    {linkOpen && <div className="composer-link-dialog" role="dialog" aria-label="编辑链接" onKeyDown={event => { event.stopPropagation(); if (event.key === 'Escape') { closeLink(); editor.commands.focus() } }}>
       <form onSubmit={event => {
-        event.preventDefault(); const href = url.trim()
+        event.preventDefault()
+        if (!editor.isEditable || !savedRange || savedRange.doc !== editor.state.doc) { closeLink(); return }
+        const href = url.trim()
         if (href && !safeRichLink(href)) { setError('请输入 http、https 或 mailto 链接'); return }
-        const chain = editor.chain().focus(); if (savedRange) chain.setTextSelection(savedRange)
-        if (href) { if (savedRange?.from === savedRange?.to && !editor.isActive('link')) chain.insertContent({ type: 'text', text: href, marks: [{ type: 'link', attrs: { href } }] }).unsetMark('link'); else chain.extendMarkRange('link').setLink({ href }) }
+        const chain = editor.chain().focus().setTextSelection(savedRange)
+        if (href) { if (savedRange.from === savedRange.to && !savedRange.linkActive) chain.insertContent({ type: 'text', text: href, marks: [{ type: 'link', attrs: { href } }] }).unsetMark('link'); else chain.extendMarkRange('link').setLink({ href }) }
         else chain.extendMarkRange('link').unsetLink()
-        chain.run(); setLinkOpen(false)
+        chain.run(); closeLink()
       }}>
         <input autoFocus aria-label="链接地址" value={url} onChange={event => setUrl(event.target.value)} placeholder="https://…"/>
-        <button type="submit">{url ? '保存' : '移除链接'}</button><button type="button" onClick={() => { setLinkOpen(false); editor.commands.focus() }}>取消</button>
+        <button type="submit">{url ? '保存' : '移除链接'}</button><button type="button" onClick={() => { closeLink(); editor.commands.focus() }}>取消</button>
       </form>{error && <span role="alert">{error}</span>}
     </div>}
   </>

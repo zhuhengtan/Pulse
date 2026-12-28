@@ -57,3 +57,13 @@ it('keeps reasoning controls disabled when the backend does not advertise suppor
   fireEvent.click(screen.getByRole('button', { name: '保存全部' }))
   expect(await screen.findByText('升级后台后可保存包含思考深度的模型路由。')).toBeTruthy()
 })
+
+it('warns about unknown vision support and incompatible tool protocols without probing on load', async () => {
+  const fixture = settingsFixture(true)
+  Object.assign(fixture.config.providers.sample, { provider: 'openai', baseURL: 'https://api.openai.com/v1' })
+  Object.assign(fixture.config.providers.sample.models.chat, { modelCode: 'gpt-6.2-sol' })
+  render(<PulseDesignSystem><SettingsPage transport={fixture.transport} canEditConfig onClose={() => {}}/></PulseDesignSystem>)
+  fireEvent.click(screen.getByRole('button', { name: '模型路由', exact: true }))
+  expect((await screen.findAllByText(/图像输入待验证/)).length).toBeGreaterThan(0)
+  expect(screen.getAllByText(/高级编辑中切换至 Responses/).length).toBeGreaterThan(0)
+})

@@ -31,6 +31,19 @@ it('rebases the entire batch once, journals the actual bytes, and reports both v
   expect(Buffer.from(begin.mock.calls[0]![0].next).toString()).toBe('// caller change\nalpha=new\nbeta=new\n')
 })
 
+it('reports a JavaScript syntax error on an incremental edit and clears it once the file parses', async () => {
+  const f = await fixture()
+  const path = 'transform.mjs'
+  const original = 'export const transform = input => [input'
+  await writeFile(join(f.root, path), original)
+  const first = await f.editor.execute({ path, expectedHash: sha(original), patches: [{ find:'[input', replace:'[input, 0' }] })
+  expect(first).toMatchObject({ changed: true, syntaxIssue: expect.stringContaining('syntax error') })
+  expect(await f.files.read(path)).toBe('export const transform = input => [input, 0')
+  const fixed = await f.editor.execute({ path, expectedHash: first.hash, patches: [{find:'[input, 0',replace:'[input, 0]'}] })
+  expect(fixed).toMatchObject({ changed:true })
+  expect(fixed.syntaxIssue).toBeUndefined()
+})
+
 it.each([
   ['alpha=caller\nbeta=old\n', 'PATCH_CONTEXT_NOT_FOUND'],
   ['alpha=old\nalpha=old\nbeta=old\n', 'PATCH_CONTEXT_AMBIGUOUS'],

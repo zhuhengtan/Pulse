@@ -12,6 +12,7 @@ export type PendingInteraction = {
 type Answer = { value: string; text?: string } | { values: string[] } | { text: string }
 const executionPhrase = (text: string) => /^(?:同意执行|确认执行|批准执行|按此方案执行|approve execution|execute the plan)$/i.test(text.trim().replace(/[。！!.]+$/u, '').trim())
 const planExecutionQuestion = (input: Record<string, unknown>) => {
+  if(input.decisionScope === 'plan-execution' && typeof input.decisionId==='string')return true
   const options = Array.isArray(input.options) ? input.options : []
   if (options.length !== 2) return false
   const label = (option: unknown) => typeof option === 'string' ? option : option && typeof option === 'object' && !Array.isArray(option) && typeof (option as { label?: unknown }).label === 'string' ? (option as { label: string }).label : ''
@@ -41,6 +42,8 @@ export function InteractionPanel({ localAdmin = false, interaction, context, rev
     let restored: Record<string, Answer> = {}
     try { const saved = JSON.parse(localStorage.getItem(key) ?? '{}'); if (saved && typeof saved === 'object' && !Array.isArray(saved)) restored = saved } catch { /* Optional draft cache. */ }
     for (const question of interaction.items) {
+      // An old draft must never preselect an affirmative release.
+      if (question.input.decisionScope === 'intent-release') delete restored[question.effectId]
       if (!restored[question.effectId] && question.input.type === 'input' && typeof question.input.defaultValue === 'string') restored[question.effectId] = { text: question.input.defaultValue }
       if (!restored[question.effectId] && question.input.type === 'multi' && (typeof question.input.min !== 'number' || question.input.min === 0)) restored[question.effectId] = { values: [] }
     }
@@ -99,7 +102,9 @@ export function InteractionPanel({ localAdmin = false, interaction, context, rev
   if (interaction.interactionKind === 'approval') {
     const tools = interaction.items.flatMap(entry => Array.isArray(entry.input.tools) ? entry.input.tools as Array<{ toolName?: string; details?: Record<string, unknown> }> : [])
     const count = interaction.items.reduce((total, entry) => total + (typeof entry.input.operationCount === 'number' ? entry.input.operationCount : Array.isArray(entry.input.tools) ? entry.input.tools.length : 1), 0)
-    const title = count > 1 ? `允许执行这 ${count} 项操作？` : tools[0]?.toolName === 'shell.exec' ? '允许执行此命令？' : tools[0]?.toolName?.startsWith('fs.') ? '允许访问这些文件？' : '允许执行此操作？'
+    const title = count === 1 && tools[0]?.toolName === 'work.stop' ? '取消这次工作运行？'
+      : count === 1 && tools[0]?.toolName === 'jarvis.observe' ? '允许将本次信息写入个人记忆？'
+      : count > 1 ? `允许执行这 ${count} 项操作？` : tools[0]?.toolName === 'shell.exec' ? '允许执行此命令？' : tools[0]?.toolName?.startsWith('fs.') ? '允许访问这些文件？' : '允许执行此操作？'
     type Offer = { token: string; prefix: string[]; commands?: string[][]; canAmend: boolean }
     const offers = interaction.items.map(entry => ({ entry, offer: entry.input.execPolicy as Offer | undefined }))
     const rememberable = offers.filter((value): value is { entry: PendingInteraction['items'][number]; offer: Offer } => Boolean(value.offer))
@@ -116,6 +121,7 @@ export function InteractionPanel({ localAdmin = false, interaction, context, rev
           <div className="approval-operations">{tools.map((tool, i) => <div className="approval-operation" key={i}>
           <span className="approval-tool">{tool.toolName ?? '操作'}</span>
           {typeof tool.details?.command === 'string' && <pre><code>{tool.details.command}{Array.isArray(tool.details.args) ? tool.details.args.map(arg => ` ${JSON.stringify(arg)}`).join('') : ''}</code></pre>}
+          {tool.toolName === 'work.stop' && typeof tool.details?.expectedRunId === 'string' && <p>目标运行 <code>{tool.details.expectedRunId}</code>。取消后无法直接恢复。</p>}
           {typeof tool.details?.path === 'string' && <code>{tool.details.path}</code>}
           {Object.keys(tool.details ?? {}).some(name => !['command', 'args', 'path'].includes(name)) && <details className="technical-details"><summary>更多操作细节</summary><pre>{JSON.stringify(tool.details, null, 2)}</pre></details>}
         </div>)}</div></details>
@@ -137,6 +143,7 @@ export function InteractionPanel({ localAdmin = false, interaction, context, rev
     <div className="question-scroll">
       <h3>{openPlan && planStart >= 0 ? <>{prompt.slice(0, planStart)}{openPlan}{prompt.slice(planStart + planPath!.length)}</> : prompt}</h3>{openPlan && planStart < 0 && <p>{openPlan}</p>}
       {typeof input.context === 'string' && input.context && <p className="question-background">{input.context}</p>}
+      {input.decisionScope === 'intent-release' && <p className="question-hint">只有选择解除并提交才会继续。自行回答或关闭将保留限制。</p>}
       {input.type === 'choice' && <div className="question-options">{options.map(choice => {
         const active = Boolean(selected && 'value' in selected && selected.value === choice.value)
         return <PulseButton className={`question-option ${active ? 'selected' : ''}`} aria-pressed={active} disabled={sending} key={choice.value} onClick={() => update({ value: choice.value })}><span className="question-radio" aria-hidden="true">{active ? '●' : ''}</span><span><strong>{choice.label ?? choice.value}</strong>{choice.description && <span className="question-option-description">{choice.description}</span>}</span></PulseButton>

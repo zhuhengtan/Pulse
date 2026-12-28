@@ -27,7 +27,7 @@ export function presentRun(input: { state: 'running' | 'interrupted' | RunComple
   if (input.state === 'failed') return { state: 'failed', label: `任务执行失败${input.completion?.errorCode ? ` · ${input.completion.errorCode}` : ''}`, tone: 'danger', terminal: true }
   if (input.state === 'cancelled') return { state: 'cancelled', label: '任务已取消', tone: 'neutral', terminal: true }
   const task = input.completion?.taskOutcome?.status
-  if (task === 'incomplete') return { state: 'incomplete', label: '任务未完成', tone: 'warning', terminal: true }
+  if (task === 'incomplete') return { state: 'incomplete', label: input.completion?.taskOutcome?.reviewStatus === 'skipped' ? '任务未完成，未复核' : '任务未完成', tone: 'warning', terminal: true }
   if (task === 'failed') return { state: 'failed', label: '任务执行失败', tone: 'danger', terminal: true }
   if (task === 'cancelled') return { state: 'cancelled', label: '任务已取消', tone: 'neutral', terminal: true }
   if (!task && input.completion?.taskRequired === false) return { state: 'finished', label: '回复完成', tone: 'neutral', terminal: true }

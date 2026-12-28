@@ -28,6 +28,10 @@ export function transcriptLines(messages: DisplayMessage[], width: number, verbo
     const isLiveActivity = (item: typeof block) => item.role === 'system' && item.id.startsWith('run-activity-');
     const separator = isLiveActivity(block) || isLiveActivity(next) ? [] : [''];
     return [...block.lines, ...separator];
+  }).flatMap((line) => {
+    // Check the final row: headings and indentation can exceed the inner wrap width.
+    const wrapped = wrapAnsi(line, Math.max(1, width), { hard: true, trim: false });
+    return wrapped.includes('\n') ? wrapped.split('\n') : [line];
   });
 }
 

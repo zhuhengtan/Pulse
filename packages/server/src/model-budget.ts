@@ -1,3 +1,5 @@
+import { cleanWorkDiagnostics, safeRunTimings, type RunTimings, cleanRecoveryCounts, taskUsage, usageRow, type UsageRow, type UsageTotal } from './task-usage.js'
+import type { AttemptDimensions } from '@hunterzhu/pulse-adapters'
 import type { VerificationDemand } from './task-controller/efficiency.js'
 import { promises as fs } from 'node:fs'
 import * as path from 'node:path'
@@ -44,6 +46,12 @@ export function budgetContinuationRunId(conversationId: string, sourceRunId: str
 }
 type UsageBase = { used: number; tokens: number; unknown: number; costs: Record<string, number> }
 interface State {
+  recoveryDecisions?: Record<string,number> | undefined
+  replanCount?:number | undefined
+  workDiagnostics?: ReturnType<typeof cleanWorkDiagnostics>
+  timings?: RunTimings | undefined
+  usageRows?: UsageRow[] | undefined
+  previousUsage?: UsageTotal | undefined
   verificationReuses?: number | undefined
   verificationDemand?: VerificationDemand | undefined
   purposeUsage?: Record<string, { inputTokens: number; outputTokens: number; reports: number }> | undefined
@@ -89,7 +97,9 @@ function parseState(raw: string): State {
   if (record.usageBase !== undefined) { const b = record.usageBase as UsageBase; if (!b || !isCount(b.used) || !isCount(b.tokens) || !isCount(b.unknown) || !b.costs || Object.values(b.costs).some(n => !Number.isFinite(n) || n < 0)) throw fail(CORRUPT, 'Invalid inherited usage.') }
   if (record.verificationDemand !== undefined) { const d = record.verificationDemand as VerificationDemand; if (!d || !isCount(d.calls) || typeof d.reason !== 'string' || typeof d.repairUsed !== 'boolean') throw fail(CORRUPT, 'Invalid verification demand.') }
   if (record.purposeUsage !== undefined && (!record.purposeUsage || typeof record.purposeUsage !== 'object' || Object.values(record.purposeUsage).some((v: any) => !v || !isCount(v.inputTokens) || !isCount(v.outputTokens) || !isCount(v.reports)))) throw fail(CORRUPT, 'Invalid purpose usage.')
-  return { verificationReuses: record.verificationReuses as number | undefined, verificationDemand: record.verificationDemand as VerificationDemand | undefined, purposeUsage: record.purposeUsage as State['purposeUsage'], renewal: record.renewal as BudgetRenewalAuthorization | undefined, usageBase: record.usageBase as UsageBase | undefined, inheritedFrom: record.inheritedFrom as string | undefined, truncationEvents: record.truncationEvents as number | undefined, limit: record.limit, used: record.used, metrics: record.metrics as UsageMetrics | undefined, usageReceipts: record.usageReceipts as string[] | undefined, policy: record.policy as ModelBudgetPolicy | undefined, purposes: record.purposes as Record<string, number> | undefined, reportedUsage: record.reportedUsage as number | undefined, inputTokens: record.inputTokens as number | undefined, outputTokens: record.outputTokens as number | undefined, tokens: record.tokens as number | undefined, costs: record.costs as Record<string, number> | undefined, unknown: record.unknown as number | undefined }
+  const rows = record.usageRows
+  if (rows !== undefined && (!Array.isArray(rows) || rows.length > record.used || rows.some(row => !row || typeof row !== 'object'))) throw fail(CORRUPT, 'Invalid usage details.')
+  return { ...(record.workDiagnostics ? {workDiagnostics:cleanWorkDiagnostics(record.workDiagnostics)} : {}), ...(record.timings ? {timings:safeRunTimings(record.timings)} : {}),recoveryDecisions:cleanRecoveryCounts(record.recoveryDecisions), replanCount:isCount(record.replanCount)?record.replanCount:undefined, usageRows: rows as UsageRow[] | undefined, previousUsage: record.previousUsage as UsageTotal | undefined, verificationReuses: record.verificationReuses as number | undefined, verificationDemand: record.verificationDemand as VerificationDemand | undefined, purposeUsage: record.purposeUsage as State['purposeUsage'], renewal: record.renewal as BudgetRenewalAuthorization | undefined, usageBase: record.usageBase as UsageBase | undefined, inheritedFrom: record.inheritedFrom as string | undefined, truncationEvents: record.truncationEvents as number | undefined, limit: record.limit, used: record.used, metrics: record.metrics as UsageMetrics | undefined, usageReceipts: record.usageReceipts as string[] | undefined, policy: record.policy as ModelBudgetPolicy | undefined, purposes: record.purposes as Record<string, number> | undefined, reportedUsage: record.reportedUsage as number | undefined, inputTokens: record.inputTokens as number | undefined, outputTokens: record.outputTokens as number | undefined, tokens: record.tokens as number | undefined, costs: record.costs as Record<string, number> | undefined, unknown: record.unknown as number | undefined }
 }
 
 /** One instance per running task; LocalHost holds the conversation lock. */
@@ -149,6 +159,19 @@ export class ModelAttemptBudget {
     return budget
   }
 
+  private evidenceMs?: number
+  observeEvidence(ms:number) { this.evidenceMs=(this.evidenceMs ?? 0)+Math.max(0,ms) }
+  async recordRecovery(decisions:unknown, replanCount:number, timings?:RunTimings,work?:unknown): Promise<void> {
+    const write = this.queue.then(async () => {
+      const next = { ...this.state,...(work?{workDiagnostics:cleanWorkDiagnostics(work)}:{}),timings:safeRunTimings({...this.state.timings,...timings,
+        ...(this.evidenceMs===undefined ? {} : {evidenceVerificationMs:Math.round(this.evidenceMs)})}),recoveryDecisions:cleanRecoveryCounts(decisions) ?? {},replanCount }
+      await this.persist(next)
+      this.state = next
+    })
+    this.queue = write.catch(()=>undefined)
+    return write
+  }
+
   async recordVerificationReuse(): Promise<void> {
     const write = this.queue.then(async () => {
       const next = { ...this.state, verificationReuses: (this.state.verificationReuses ?? 0) + 1 }
@@ -200,7 +223,7 @@ export class ModelAttemptBudget {
     const caps = { ...previous.policy?.maxCostByCurrency, ...this.state.policy?.maxCostByCurrency }
     for (const currency of Object.keys(caps)) caps[currency] = Math.min(previous.policy?.maxCostByCurrency?.[currency] ?? Infinity, this.state.policy?.maxCostByCurrency?.[currency] ?? Infinity)
     const policy = { ...previous.policy, ...this.state.policy, ...(maxTokens.length ? { maxTokens: Math.min(...maxTokens) } : {}), ...(Object.keys(caps).length ? { maxCostByCurrency: caps } : {}), ...(previous.policy?.unknownUsage === 'stop' || this.state.policy?.unknownUsage === 'stop' ? { unknownUsage: 'stop' as const } : {}) }
-    const next: State = { ...this.state, limit, inheritedFrom: previousPath, ...(renewal ? { renewal } : {}), ...(carry ? { usageBase: { used: (base?.used ?? 0) + previous.used, tokens: (base?.tokens ?? 0) + (previous.tokens ?? 0), unknown: (base?.unknown ?? 0) + (previous.unknown ?? 0), costs }, policy } : {}) }
+    const next: State = { ...this.state, limit, inheritedFrom: previousPath, previousUsage: taskUsage(previous,false).cumulative, ...(renewal ? { renewal } : {}), ...(carry ? { usageBase: { used: (base?.used ?? 0) + previous.used, tokens: (base?.tokens ?? 0) + (previous.tokens ?? 0), unknown: (base?.unknown ?? 0) + (previous.unknown ?? 0), costs }, policy } : {}) }
     await this.persist(next)
     this.state = next; this.limitCount = limit
   }
@@ -245,7 +268,7 @@ export class ModelAttemptBudget {
   }
 
   get accounting(): Readonly<State> { return structuredClone(this.state) }
-  async recordUsage(usage?: Partial<Record<UsageMetric, number>> & { outputTruncated?: boolean; costs?: Array<{ currency: string; amount: number }>; cost?: { currency: string; amount: number } }, receiptId?: string, purpose?: string): Promise<void> {
+  async recordUsage(usage?: Partial<Record<UsageMetric, number>> & { outputTruncated?: boolean; costs?: Array<{ currency: string; amount: number }>; cost?: { currency: string; amount: number } }, receiptId?: string, purpose?: string, dimensions?: AttemptDimensions): Promise<void> {
     const run = this.queue.then(async () => {
       if (receiptId && this.state.usageReceipts?.includes(receiptId)) return
       if (usage?.cost) usage = { ...usage, costs: [...(usage.costs ?? []), usage.cost] }
@@ -266,6 +289,8 @@ export class ModelAttemptBudget {
         const prior = metrics[key] ?? { total: key === 'inputTokens' || key === 'outputTokens' ? this.state[key] ?? 0 : 0, known: key === 'inputTokens' || key === 'outputTokens' ? this.state.reportedUsage ?? 0 : 0 }
         metrics[key] = { total: prior.total + value, known: prior.known + 1 }
       }
+      if ((this.state.usageRows?.length ?? 0) < this.state.used)
+        next.usageRows = [...(this.state.usageRows ?? []), usageRow(usage ?? {}, purpose === 'work' && dimensions ? dimensions.phase : purpose, dimensions)]
       Object.assign(next, { metrics, ...(receiptId ? { usageReceipts: [...(this.state.usageReceipts ?? []), receiptId] } : {}) })
       await this.persist(next); this.state = next
     }); this.queue = run.catch(() => undefined); return run

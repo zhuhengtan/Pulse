@@ -299,6 +299,8 @@ function parseHumanArbitrationDecision(value: unknown): HumanArbitrationDecision
     inputId: candidate.inputId,
     agentId: candidate.agentId,
     action: candidate.action as HumanArbitrationDecision['action'],
+    ...(candidate.action === 'steer' && candidate.decisionMetadata !== undefined && JSON.stringify(candidate.decisionMetadata).length <= 8192
+      ? { decisionMetadata: candidate.decisionMetadata as JsonValue } : {}),
     ...(candidate.targetLaneId === undefined ? {} : { targetLaneId: candidate.targetLaneId }),
     ...(candidate.targetEffectId === undefined ? {} : { targetEffectId: candidate.targetEffectId }),
     ...(candidate.reason === undefined ? {} : { reason: candidate.reason }),
@@ -942,6 +944,7 @@ export class PulseRuntime {
   private commitHumanInputDecision(record: HumanInputRecord, decision: HumanArbitrationDecision, eventType = 'human.input.decided'): void {
     const next = structuredClone(record)
     next.decision = decision.action
+    if (decision.decisionMetadata !== undefined) next.decisionMetadata = decision.decisionMetadata
     if (decision.reason === undefined) delete next.decisionReason
     else next.decisionReason = decision.reason
     next.decisionModelId = decision.modelId
@@ -983,10 +986,11 @@ export class PulseRuntime {
         const deferred = structuredClone(record); deferred.status = 'deferred'; this.commitHumanInputDecision(record, { ...decision, action: 'defer', reason: decision.reason ?? 'Target lane is no longer active.' }, 'human.input.deferred'); Object.assign(record, deferred); return true
       }
       const nextLane = structuredClone(lane)
-      nextLane.pendingHumanInputs = [...(nextLane.pendingHumanInputs ?? []), structuredClone(record)]
+      const metadata = decision.decisionMetadata === undefined ? {} : {decisionMetadata: decision.decisionMetadata}
+      nextLane.pendingHumanInputs = [...(nextLane.pendingHumanInputs ?? []), structuredClone({...record,...metadata})]
       nextLane.priority = Math.max(nextLane.priority, 2)
       nextLane.version++
-      const next = structuredClone(record); next.status = 'consumed'; next.handledByLaneId = lane.id
+      const next = structuredClone({...record,...metadata}); next.status = 'consumed'; next.handledByLaneId = lane.id
       this.commitHumanInputDecision(record, decision)
       const mutations: Mutation[] = [{ op: 'setHumanInput', inputId: record.id, record: next }, { op: 'setLane', laneId: lane.id, record: nextLane }, { op: 'appendEvent', event: { type: 'human.input.steered', agentId: record.agentId, laneId: lane.id, data: { inputId: record.id, priority: 'human' } } }]
       this.assertStorageAdmission(mutations); commitMutationTransaction(this.state, this.mutationLog, `human-input:${record.id}:steer`, mutations, this.state.now, this.sessionId); Object.assign(record, next); this.state.humanInputs.set(record.id, record); Object.assign(lane, nextLane); this.state.lanes.set(lane.id, lane)

@@ -1,3 +1,4 @@
+import { professionalSkills } from './work-guides.js'
 import { skillCreatorFiles } from './skill-creator-content.js'
 /**
  * Skill text compiled into Pulse. Kept as plain data so it ships inside the
@@ -11,6 +12,7 @@ export interface BuiltinSkillContent {
 }
 
 export const builtinSkillContents: readonly BuiltinSkillContent[] = [
+  ...professionalSkills,
   { name: 'skill-creator', title: 'Skill Creator', description: '创建、修改、验证和安装 Pulse 技能。', content: skillCreatorFiles['SKILL.md']! },
   {
     name: 'grill-and-plan',

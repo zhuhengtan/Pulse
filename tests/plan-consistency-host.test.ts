@@ -232,20 +232,19 @@ it('reports a blocked controller plan without entering an approval or dispatch l
     expect(outcome.text).not.toContain('NO_PROGRESS')
     expect(await run.taskOutcome()).toMatchObject({ status: 'incomplete' })
     expect(reviewed).toBe(1)
-    expect(providerCalls).toBe(14)
+    expect(providerCalls).toBe(7)
     expect(work).toBe(4)
     expect(await run.pendingInteractions()).toEqual([])
     const root = join(cwd, 'data/conversations', conversation.id, 'runs', run.id)
     const state = JSON.parse(await readFile(join(root, 'task-controller.json'), 'utf8'))
-    // Stop at the real eight-stagnant-recovery guard, not an earlier budget
-    // checkpoint. The eighth attempt is pending after seven no-progress results.
-    expect(state.goalRecoveries).toBe(8)
-    expect(state.recoveryNoProgress).toBe(7)
-    expect(state.recoveryAttempts.map((attempt: any) => attempt.result)).toEqual([
-      ...Array<string>(7).fill('no-progress'), 'pending',
-    ])
+    // Repeating the same prerequisite and evidence closes the recovery
+    // scope before the older eight-iteration fallback or a budget stop.
+    expect(state.goalRecoveries).toBe(1)
+    expect(state.recoveryNoProgress).toBe(0)
+    expect(state.recoveryAttempts.map((attempt: any) => attempt.result)).toEqual(['pending'])
+    expect(state.tasks[0]).toMatchObject({status:'blocked', note:expect.stringContaining('PLAN_REVIEW_REQUIRED')})
     expect(state.budgetStopped).toBeUndefined()
-    expect(state.actualBudget).toMatchObject({ limit: 16, used: 13, workAllowed: true })
+    expect(state.actualBudget).toMatchObject({ limit: 16, used: 6, workAllowed: true })
     const snapshot = JSON.parse(await readFile(join(root, 'runtime.json'), 'utf8'))
     const effects = snapshot.state.state.effects.map(([, effect]: any) => effect)
     expect(effects.filter((effect: any) => effect.kind === 'human')).toEqual([])
@@ -255,7 +254,7 @@ it('reports a blocked controller plan without entering an approval or dispatch l
     expect(await readFile(join(cwd, 'docs/plans/feature.md'), 'utf8')).toBe('# Plan\nP1: no authorized mechanism exists.')
     await expect(readFile(join(cwd, 'feature.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
   } finally { await host.close(); await rm(cwd, { recursive: true, force: true }) }
-// Native Ubuntu took 9.823s with real durable checkpoints and all eight
-// recovery attempts. Give this bounded fixture about twice that observation;
+// Native Ubuntu took 9.823s with real durable checkpoints and the older
+// recovery loop. Give this bounded fixture about twice that observation;
 // Windows continues to inherit its existing native setup/cleanup envelope.
 }, process.platform === 'win32' ? undefined : 20_000)

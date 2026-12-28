@@ -575,11 +575,17 @@ export function globalContextRef(agentId: AgentId, version: ContextVersion): str
 export function laneContextRef(laneId: LaneId, version: ContextVersion): string { return `lane:${laneId}:${version}` }
 
 export function parseContextSnapshotRef(ref: string): ContextSnapshotRef | undefined {
-  const parts = ref.split(':')
-  if (parts[0] === 'global' && parts.length === 3 && parts[1] !== undefined && parts[2] !== undefined && /^\d+$/.test(parts[2])) return { kind: 'global', agentId: parts[1], version: Number(parts[2]) }
-  if (parts[0] === 'global' && parts.length === 2 && parts[1] !== undefined && /^\d+$/.test(parts[1])) return { kind: 'global', version: Number(parts[1]) }
-  if (parts[0] === 'lane' && parts.length === 3 && parts[1] !== undefined && parts[2] !== undefined && /^\d+$/.test(parts[2])) return { kind: 'lane', laneId: parts[1], version: Number(parts[2]) }
-  return undefined
+  const first = ref.indexOf(':')
+  if (first === -1) return undefined
+  const kind = ref.slice(0, first)
+  if (kind !== 'global' && kind !== 'lane') return undefined
+  const last = ref.lastIndexOf(':')
+  const versionText = ref.slice(last + 1)
+  if (!/^\d+$/.test(versionText)) return undefined
+  const version = Number(versionText)
+  if (first === last) return kind === 'global' ? { kind, version } : undefined
+  const id = ref.slice(first + 1, last)
+  return kind === 'global' ? { kind, agentId: id, version } : { kind, laneId: id, version }
 }
 
 export function privacyForContextSnapshot(state: RuntimeState, lane: LaneRecord, ref: string): PrivacyMetadata | undefined {
@@ -632,6 +638,7 @@ export interface HumanInputRecord {
   targetEffectId?: EffectId
   handledByLaneId?: LaneId
   decision?: 'respond' | 'steer' | 'spawn' | 'defer' | 'cancel'
+  decisionMetadata?: JsonValue
   decisionReason?: string
   decisionModelId?: string
   decidedAt?: number

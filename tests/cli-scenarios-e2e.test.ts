@@ -642,7 +642,11 @@ describe('AI CLI scenarios end-to-end tests', () => {
     }
 
     const stageAssessments = [
-      { status: 'blocked', evidenceRefs: [], note: '外部基础设施服务访问受阻，无法连通目标集群' },
+      {
+        status: 'blocked', evidenceRefs: [], note: '外部基础设施服务访问受阻，无法连通目标集群',
+        issue: { type: 'environment_unavailable', criterionId: 'criterion-1',
+          gap: '外部基础设施服务访问受阻，无法连通目标集群', action: '恢复依赖服务' },
+      },
     ]
 
     const cascadeRes = await runCli([
@@ -691,17 +695,13 @@ describe('AI CLI scenarios end-to-end tests', () => {
     expect(resultEvent).toBeDefined()
     expect(resultEvent.taskOutcome?.status).toBe('incomplete')
     expect(invocations()).toBe(1)
-    const [state] = await assertBoundedWork(dataDir, [15])
-    expect(state.budget).toMatchObject({ limit: 16, used: 15, purposes: { planning: 10, work: 2, verification: 3 } })
-    expect(state.task.recoveryAttempts).toHaveLength(2)
-    expect(state.task.recoveryAttempts[0].failures).toEqual(expect.arrayContaining([expect.objectContaining({ code: 'DELIVERY_UNMET' })]))
-    const original = state.task.priorTasks.filter((task: any) => ['stage-1', 'stage-2'].includes(task.id))
-    expect(original).toEqual([
-      expect.objectContaining({ id: 'stage-1', status: 'blocked', attempts: 1, modelCalls: 1 }),
-      expect.objectContaining({ id: 'stage-2', status: 'blocked', attempts: 0, modelCalls: 0 }),
-    ])
+    const [state] = await assertBoundedWork(dataDir, [3])
+    expect(state.budget).toMatchObject({ limit: 16, used: 3, purposes: { planning: 1, work: 1, verification: 1 } })
+    expect(state.task.recoveryAttempts ?? []).toHaveLength(0)
     expect(resultEvent.taskOutcome.criteria).toHaveLength(2)
     expect(resultEvent.taskOutcome.criteria.every((criterion: any) => criterion.status !== 'passed')).toBe(true)
+    expect(resultEvent.taskOutcome?.replanCount).toBe(0)
+    expect(resultEvent.taskOutcome?.criteria.every((c: any) => c.rationale.includes('environment_unavailable'))).toBe(true)
   }, scenarioBudget(1, true))
 
   scenario('Scenario 13: Multi-turn long-lived session lifecycle and conversation transcript persistence', async ({ createDirectory, runCli, invocations }) => {

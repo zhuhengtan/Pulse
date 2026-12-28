@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, writeFile, rm, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, expect, it } from 'vitest'
-import { ensureBuild } from '../scripts/build/ensure.mjs'
+import { ensureBuild, verifyBuild } from '../scripts/build/ensure.mjs'
 const roots: string[] = []
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))) })
 async function fixture() {
@@ -52,4 +52,19 @@ it('serializes two simultaneous build requests without duplicate builds', async 
   const f = await fixture()
   const results = await Promise.all([ensureBuild('workspace', f.options), ensureBuild('workspace', f.options)])
   expect(results.map(x => x.reused).sort()).toEqual([false, true]); expect(f.builds()).toBe(1)
+})
+
+it('rejects stale evaluation inputs and outputs without silently rebuilding them', async () => {
+  const f = await fixture()
+  await expect(verifyBuild('workspace', f.options)).rejects.toThrow('BUILD_RECEIPT_MISSING')
+  await ensureBuild('workspace', f.options)
+  expect(await verifyBuild('workspace', f.options)).toMatchObject({ schema: 1 })
+  await writeFile(join(f.root, 'packages/a/input.ts'), 'export const a = 2')
+  await expect(verifyBuild('workspace', f.options)).rejects.toThrow('BUILD_INPUT_CHANGED')
+  await ensureBuild('workspace', f.options)
+  await writeFile(join(f.root, 'packages/b/dist/index.js'), 'previous build')
+  await expect(verifyBuild('workspace', f.options)).rejects.toThrow('BUILD_OUTPUT_CHANGED')
+  await mkdir(join(f.root,'.pulse-dev/build-state/lock'))
+  await expect(verifyBuild('workspace', f.options)).rejects.toThrow('BUILD_IN_PROGRESS')
+  expect(f.builds()).toBe(2)
 })

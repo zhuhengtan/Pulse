@@ -103,7 +103,7 @@ export class DeviceVoiceController extends VoiceController {
     preview.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     preview.webContents.on('will-navigate', event => event.preventDefault());
     this.previewDeviceId = config.speakerId ?? '';
-    this.previewAudio = { audio: input.audio, mime: input.mime }; this.previewStarted = false;
+    this.previewAudio = { audio: input.audio, mime: input.mime, ...(Number.isFinite(input.rate)?{rate:input.rate}:{}) }; this.previewStarted = false;
     let timeout;
     try {
       const finished = new Promise((resolve, reject) => { this.finishOutputPreview = error => error ? reject(error) : resolve({ ok: true }); timeout = setTimeout(() => reject(new Error('VOICE_OUTPUT_PREVIEW_TIMEOUT')), 30_000); });
@@ -116,6 +116,10 @@ export class DeviceVoiceController extends VoiceController {
     }
   }
   async action(action, input = {}) {
+    if (action === 'preview-duck') {
+      this.outputPreview?.webContents.send('pulse:voice-command',{type:'duck',active:input.active===true});
+      return {ok:true};
+    }
     if (action === 'preview-stop') { this.stopOutputPreview(); return { ok: true }; }
     if (action === 'preview-output') { if (this.closed) throw new Error('VOICE_LOCAL_PROCESS_STOPPED'); return this.previewOutput(input); }
     if (action === 'stop' || action === 'pause') this.stopOutputPreview();

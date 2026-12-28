@@ -57,6 +57,115 @@ export class FileSnapshotManager {
   private readonly walDir: string
   private readonly rollbacksDir: string
   private readonly historyDir: string
+  private readonly emitted = new Map<string, { digest: string; length: number }>()
+  private readonly createdDirs = new Set<string>()
+  private readonly journalPairs = new Map<string, string>()
+  private provenance: { file: string; scope: string } | undefined
+  private saving = Promise.resolve()
+
+  /** Called by Host only, with its private run directory. Never reconstruct
+   * ownership from a workspace journal or a model-supplied path. */
+  async bindRunProof(directory: string, conversationId: string, runId: string): Promise<void> {
+    if (this.externalStore || this.provenance || this.emitted.size) return
+    const paths = await Promise.all([realpath(this.root), realpath(directory)]).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error
+      return undefined // Legacy tool registration may have no run store.
+    })
+    if (!paths) return
+    const [root, privateDirectory] = paths
+    const outside = relative(root, privateDirectory).replaceAll('\\', '/')
+    if (!isAbsolute(outside) && !outside.startsWith('../')) return
+    const scope = createHash('sha256').update(JSON.stringify([root, conversationId, runId])).digest('hex')
+    const file = join(privateDirectory, 'snapshot-proof.json')
+    this.provenance = { file, scope }
+    try {
+      const stat = await lstat(file)
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > 131072) return
+      const proof = JSON.parse(await readFile(file, 'utf8'))
+      if (proof.version !== 1 || proof.scope !== scope || !Array.isArray(proof.files) ||
+          !proof.files.length || proof.files.length > 256) return
+      const files = new Map<string, { digest: string; length: number }>()
+      const pairs = new Map<string, string>()
+      for (const { name, digest, length } of proof.files) {
+        if (typeof name !== 'string' || !/^(?:blobs\/[a-f0-9]{64}|(?:wal|history)\/owner-v2-[a-f0-9]{64}\.json)$/.test(name) ||
+            typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest) || !Number.isSafeInteger(length) || length < 0) return
+        const path = join(dirname(this.walDir), name)
+        if (files.has(path)) return
+        files.set(path, {digest, length})
+        if (name.startsWith('wal/')) pairs.set(path, join(this.historyDir, name.slice(4)))
+      }
+      if (!pairs.size || [...pairs.values()].some(path => !files.has(path))) return
+      for (const dir of this.storeDirs()) this.createdDirs.add(dir)
+      for (const [path, info] of files) this.emitted.set(path, info)
+      for (const [path, history] of pairs) this.journalPairs.set(path, history)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.provenance = undefined
+    }
+  }
+
+  private storeDirs() {
+    const base = dirname(this.walDir)
+    return [dirname(base), base, this.blobsDir, this.walDir, this.historyDir, this.rollbacksDir]
+  }
+
+  private async checkpointProof() {
+    const proof = this.provenance
+    if (!proof || !this.storeDirs().every(dir => this.createdDirs.has(dir))) return
+    this.saving = this.saving.then(async () => {
+      const files = [...this.emitted].map(([path, info]) => ({
+        name: relative(dirname(this.walDir), path).replaceAll('\\', '/'), ...info,
+      }))
+      await this.atomicBytes(proof.file, Buffer.from(JSON.stringify({ version: 1, scope: proof.scope, files })), false)
+    }).catch(() => {
+      // This optional attribution index must not turn a landed write into a
+      // failed operation. Absence of the proof leaves ownership unconfirmed.
+      this.provenance = undefined
+    })
+    await this.saving
+  }
+
+  /** Positive attribution requires this manager's creation receipts AND matching
+   * bytes. Existing stores, foreign entries and links are never hidden. */
+  async onlyOwnMetadata(): Promise<boolean> {
+    if (this.externalStore || !this.emitted.size) return false
+    const root = resolve(this.root, '.pulse')
+    const verified = new Set<string>()
+    const directories = new Set<string>()
+    const check = async (dir: string): Promise<boolean> => {
+      if (!this.createdDirs.has(dir)) return false
+      const info = await lstat(dir)
+      if (!info.isDirectory() || info.isSymbolicLink()) return false
+      directories.add(dir)
+      const entries = await readdir(dir, { withFileTypes: true })
+      if (entries.length > 128) return false
+      for (const entry of entries) {
+        const path = join(dir, entry.name)
+        if (entry.isDirectory()) {
+          if (!await check(path)) return false
+          continue
+        }
+        const expected = this.emitted.get(path)
+        if (!entry.isFile() || !expected || expected.length > 1024 * 1024) return false
+        const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+        try {
+          const stat = await handle.stat()
+          if (!stat.isFile() || stat.nlink !== 1 || stat.size !== expected.length) return false
+          if (createHash('sha256').update(await handle.readFile()).digest('hex') !== expected.digest) return false
+          verified.add(path)
+        } finally { await handle.close() }
+      }
+      return true
+    }
+    try {
+      if (!await check(root) || !this.journalPairs.size) return false
+      if (this.storeDirs().some(dir => !directories.has(dir))) return false
+      for (const path of this.emitted.keys())
+        if (dirname(path) === this.blobsDir && !verified.has(path)) return false
+      for (const [pending, committed] of this.journalPairs)
+        if (verified.has(pending) === verified.has(committed)) return false
+      return true
+    } catch { return false }
+  }
 
   constructor(readonly root: string, readonly fsTool: FilesystemTool, private readonly externalStore?: { storageRoot: string; validate: () => Promise<void> }) {
     const base = externalStore ? resolve(externalStore.storageRoot) : resolve(root, '.pulse/file-snapshots')
@@ -88,7 +197,7 @@ export class FileSnapshotManager {
     if (!info) {
       const parentInfo = await lstat(dirname(target)).catch(() => undefined)
       if (!parentInfo || parentInfo.isSymbolicLink() || !parentInfo.isDirectory()) throw walError('WAL_PATH_ESCAPE')
-      try { await mkdir(target) }
+      try { await mkdir(target); if (!this.externalStore) this.createdDirs.add(target) }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
       info = await lstat(target).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return undefined; throw error })
     }
@@ -128,7 +237,7 @@ export class FileSnapshotManager {
     return recordConversation === ownerConversation
   }
 
-  private async atomicBytes(target: string, bytes: Uint8Array): Promise<void> {
+  private async atomicBytes(target: string, bytes: Uint8Array, track = true): Promise<void> {
     if (this.externalStore) { await this.externalStore.validate(); if (!await this.containedDirectory(dirname(target))) throw walError('WAL_PATH_ESCAPE') }
     const existing = await lstat(target).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return undefined; throw error })
     if (existing?.isSymbolicLink()) throw walError('WAL_PATH_ESCAPE')
@@ -145,6 +254,8 @@ export class FileSnapshotManager {
     try { await replaceStateFile(temporary, target) }
     catch (error) { await rm(temporary, { force: true }).catch(() => undefined); throw error }
     await syncFileHistoryDirectory(dirname(target))
+    if (track && !this.externalStore && this.emitted.size < 256)
+      this.emitted.set(target, { digest: createHash('sha256').update(bytes).digest('hex'), length: bytes.byteLength })
   }
 
   private async saveBlob(hash: string, bytes: Buffer): Promise<void> {
@@ -167,7 +278,20 @@ export class FileSnapshotManager {
 
   private async writeRecord(record: WalRecord): Promise<void> {
     const existing = (await this.loadOwners(this.walDir, [record], true))[0]
-    await this.atomicBytes(existing?.file ?? this.storeFile(this.walDir, record), Buffer.from(JSON.stringify(record), 'utf8'))
+    const path = existing?.file ?? this.storeFile(this.walDir, record)
+    await this.atomicBytes(path, Buffer.from(JSON.stringify(record), 'utf8'))
+    // A separate checkpoint writer archives the WAL. Pin the only legitimate
+    // successor from the original in-memory record, never from untrusted disk.
+    if (!this.externalStore && this.emitted.size < 256) {
+      const history = this.storeFile(this.historyDir, record)
+      const bytes = this.committedBytes(record)
+      this.journalPairs.set(path, history)
+      this.emitted.set(history, { digest: createHash('sha256').update(bytes).digest('hex'), length: bytes.length })
+    }
+  }
+
+  private committedBytes(record: WalRecord) {
+    return Buffer.from(JSON.stringify({ ...record, status: 'committed' }), 'utf8')
   }
 
   private parseRecord(raw: string): WalRecord {
@@ -227,6 +351,7 @@ export class FileSnapshotManager {
     for (const stored of await this.loadOwners(this.walDir, [owner], true)) {
       stored.record.status = 'landed'
       await this.atomicBytes(stored.file, Buffer.from(JSON.stringify(stored.record), 'utf8'))
+      await this.checkpointProof()
     }
   }
 
@@ -322,7 +447,7 @@ export class FileSnapshotManager {
     const existing = await lstat(file).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return undefined; throw error })
     if (existing?.isSymbolicLink()) throw walError('WAL_PATH_ESCAPE')
     if (existing) { await syncFileHistoryDirectory(this.historyDir); return }
-    await this.atomicBytes(file, Buffer.from(JSON.stringify({ ...record, status: 'committed' }), 'utf8'))
+    await this.atomicBytes(file, this.committedBytes(record))
   }
 
   /** Refuse a snapshot directory whose own path or any ancestor is a symlink or leaves the workspace. Missing is not an error. */

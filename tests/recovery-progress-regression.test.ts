@@ -129,7 +129,7 @@ describe('F6 real native directory receipts through the Host controller', () => 
 })
 
 describe('F7 cold Host continuation of a saved controller 57 run', () => {
-  it('rebinds to controller 58, keeps requirement, budget, answered approval and landed write, and never repeats the write', async () => {
+  it('rebinds to controller 60, keeps requirement, budget, answered approval and landed write, and never repeats the write', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'pulse-f7-cold-'))
     const objective = 'Create a.txt containing alpha and b.txt containing beta.'
     let work = 0
@@ -163,14 +163,14 @@ describe('F7 cold Host continuation of a saved controller 57 run', () => {
       // Persist the pause as the previous release did: input names controller 57 and the lane is bound to program 57.
       await first.close({ preserveRuns: true })
       const input = JSON.parse(await readFile(join(runDir, 'input.json'), 'utf8'))
-      expect(input.controllerVersion).toBe('58')
+      expect(input.controllerVersion).toBe('61')
       await writeFile(join(runDir, 'input.json'), JSON.stringify({ ...input, controllerVersion: '57' }, null, 2))
       const backend = new FileRuntimePersistenceBackend(join(runDir, 'runtime.json'))
       const saved = (await backend.load())!
       const hydrated = saved.snapshotBodies === 'external' && backend.snapshotStore ? await hydrateRuntimeSnapshotBodies(saved, backend.snapshotStore) : saved
       const restoredOld = importRuntimePersistence(hydrated)
       let rewritten = 0
-      for (const lane of restoredOld.state.lanes.values()) if (lane.resume.programId === 'pulse.assistant' && lane.resume.programVersion === '58') { lane.resume.programVersion = '57'; rewritten++ }
+      for (const lane of restoredOld.state.lanes.values()) if (lane.resume.programId === 'pulse.assistant' && lane.resume.programVersion === '61') { lane.resume.programVersion = '57'; rewritten++ }
       expect(rewritten).toBeGreaterThan(0)
       const quarantine = new QuarantineScope(); if (restoredOld.quarantine) quarantine.restore(restoredOld.quarantine)
       const checkpoint = exportRuntimeCheckpoint(restoredOld.state, restoredOld.mutationLog, restoredOld.outbox, quarantine, restoredOld.storagePolicy, {}, restoredOld.factInbox, hydrated.compatibility as any)

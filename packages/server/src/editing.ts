@@ -57,7 +57,12 @@ export async function checkNewJavaScript(path: string, content: string, signal?:
     child.stderr.on('data', chunk => { diagnostic = (diagnostic + String(chunk)).slice(0, 2000) })
     child.stdin.on('error', () => undefined)
     child.on('error', error => { clearTimeout(timer); reject(error) })
-    child.on('close', code => { clearTimeout(timer); if (code === 0) resolve(); else reject(editingError('DRAFT_SYNTAX_INVALID', `JavaScript syntax check failed; complete the source before writing or committing. ${diagnostic}`)) })
+    child.on('close', code => {
+      clearTimeout(timer)
+      if (code === 0) resolve()
+      else if (code === null) reject(editingError('DRAFT_SYNTAX_UNAVAILABLE', 'JavaScript syntax check did not exit normally.'))
+      else reject(editingError('DRAFT_SYNTAX_INVALID', `JavaScript syntax check failed; complete the source before writing or committing. ${diagnostic}`))
+    })
     child.stdin.end(content)
   })
 }
@@ -346,6 +351,7 @@ export type PatchMatching = 'exact' | 'normalized'
 export interface PatchEditResult {
   path: string; replacements: number; bytes: number; hash: string; beforeHash: string; changed: boolean
   alreadyApplied?: boolean; rebased?: boolean; requestedBaseHash?: string
+  syntaxIssue?: string
 }
 interface PatchEditInput { path: string; patches: ExactFragment[]; expectedHash?: string | undefined; all?: boolean | undefined }
 
@@ -414,7 +420,20 @@ export class ExactPatchEditor {
         if (expectedHash !== undefined && !/^[a-f0-9]{64}$/.test(expectedHash)) throw editingError('INVALID_FILE_BASELINE_HASH', 'Use the SHA-256 from a visible file read.')
         return await this.files.editText(path, PATCH_FILE_BYTES, async source => {
           const proposed = this.prepare(input, source)
-          if (proposed.result.changed) await this.validate?.(path, proposed.content)
+          if (!proposed.result.changed) return proposed
+          await this.validate?.(path, proposed.content)
+          // Incremental edits may temporarily leave a file incomplete. Report
+          // a parse failure on a small JS post-image without rejecting the edit
+          // or running the edited code. The test runner remains independent.
+          if (proposed.result.bytes <= STREAM_BYTES) {
+            try {
+              await checkNewJavaScript(path, proposed.content, signal)
+            } catch (error) {
+              signal?.throwIfAborted()
+              if ((error as { code?: string }).code === 'DRAFT_SYNTAX_INVALID')
+                proposed.result.syntaxIssue = 'The edited JavaScript still has a syntax error. Read the edited section, correct the syntax, and run the requested verification.'
+            }
+          }
           return proposed
         }, signal)
       }

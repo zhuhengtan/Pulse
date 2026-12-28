@@ -90,3 +90,19 @@ it.each(['38', '39'] as const)('restricts inventory mutations under the current 
   expect(global().taskOutcome.status).toBe('accepted')
   expect(mutations).toEqual([])
 })
+
+it.each([
+  '检查服务配置和路由，接入新字段并导出解析函数。',
+  '检查计费来源和完整性，计算 activeCount；缺失数据时返回 null。',
+  '检查包边界；仅在两个文件中实现并导出公共接口。',
+  '检查源数据及有效口径，汇总结果，仅写入 totals.json。',
+  '检查报表与测试，先复现问题，再仅修复 src/report.ts。',
+  'Inspect the configuration, then implement support in the parser.',
+])('keeps a distinct implementation clause after inspection: %s', goal => {
+  const [task] = normalizeStageKinds([{id:'stage',goal,kind:'edit',check:'回读核对',dependsOn:[],criterionIds:['c']}],true,true,true,true,true)
+  expect(task?.kind).toBe('edit')
+  expect(isReadOnlyInventoryStage(goal,'回读核对',task?.kind,true)).toBe(false)
+})
+it.each(['只读检查项目，修改记录是否完整', '检查配置，确认新增字段是否存在', '检查配置，修改记录是否完整', '检查日志，“写入 output.md” 是原始内容', '检查路径，禁止修改任何文件'])('keeps inspections read only: %s', goal => {
+  expect(stageRequiresFileChange(goal,'核对结果','edit',true,true,true,true,true)).toBe(false)
+})

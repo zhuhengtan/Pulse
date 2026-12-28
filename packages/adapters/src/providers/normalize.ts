@@ -1,5 +1,18 @@
 import type { LLMResult } from '@hunterzhu/pulse-runtime'
 
+// Classify only trusted adapter codes. User text, model output and tool logs
+// must never be able to interrupt other stages by quoting an error.
+export function permanentProviderFailure(code?: string): boolean {
+  return !!code && /^PROVIDER_(?:HTTP_(?:400|401|402|403|404|405|415|422)|QUOTA_EXHAUSTED|PROTOCOL_INCOMPATIBLE)$/.test(code)
+}
+
+export function providerRemedy(code: string): string {
+  if (code === 'PROVIDER_PROTOCOL_INCOMPATIBLE') return '当前模型不能同时使用工具和推理参数，请将服务商 API 格式切换至 Responses。'
+  if (code === 'PROVIDER_HTTP_401' || code === 'PROVIDER_HTTP_403') return '请检查服务商凭据和模型访问权限。'
+  if (code === 'PROVIDER_QUOTA_EXHAUSTED' || code === 'PROVIDER_HTTP_402') return '服务商额度不足，请检查用量和余额。'
+  return '服务商拒绝请求，请检查模型、API 格式和请求参数。'
+}
+
 export interface ProviderSseEvent { event?: string; data: any }
 
 export function providerHttpError(status: number, detail?: string): Error & { code: string; retryable: boolean } {
@@ -12,7 +25,10 @@ export function providerHttpError(status: number, detail?: string): Error & { co
 export async function providerHttpErrorFromResponse(response: Response): Promise<Error & { code: string; retryable: boolean }> {
   let raw = ''
   try { raw = typeof response.text === 'function' ? await response.text() : '' } catch { /* keep the status-only error */ }
-  return providerHttpError(response.status, summarizeProviderError(raw))
+  const detail = summarizeProviderError(raw)
+  if ((response.status === 429 || response.status === 402) && /\b(insufficient_quota|billing_hard_limit_reached|quota_exceeded)\b/i.test(detail ?? ''))
+    return Object.assign(new Error('服务商额度不足，请检查用量和余额。'), { code: 'PROVIDER_QUOTA_EXHAUSTED', retryable: false })
+  return providerHttpError(response.status, detail)
 }
 
 function summarizeProviderError(raw: string): string | undefined {
@@ -159,7 +175,7 @@ export function normalizeOpenAIResponse(response: any, toolNameAliases?: Readonl
   }
   const rawUsage = root.usage === undefined ? undefined : providerRecord(root.usage, 'OpenAI usage')
   const promptDetails = rawUsage?.prompt_tokens_details === undefined ? undefined : providerRecord(rawUsage.prompt_tokens_details, 'OpenAI prompt token details')
-  const usage = normalizeUsage(rawUsage === undefined ? undefined : { ...rawUsage, cached_tokens: rawUsage.cached_tokens ?? promptDetails?.cached_tokens ?? rawUsage.prompt_cache_hit_tokens ?? rawUsage.cache_read_input_tokens, uncached_tokens: rawUsage.prompt_cache_miss_tokens, reasoning_tokens: rawUsage.completion_tokens_details?.reasoning_tokens ?? rawUsage.reasoning_tokens }, { input: 'prompt_tokens', output: 'completion_tokens', cached: 'cached_tokens', reasoning: 'reasoning_tokens' }, 'OpenAI')
+  const usage = normalizeUsage(rawUsage === undefined ? undefined : { ...rawUsage, cache_creation_input_tokens: promptDetails?.cache_write_tokens ?? rawUsage.cache_creation_input_tokens, cached_tokens: rawUsage.cached_tokens ?? promptDetails?.cached_tokens ?? rawUsage.prompt_cache_hit_tokens ?? rawUsage.cache_read_input_tokens, uncached_tokens: rawUsage.prompt_cache_miss_tokens, reasoning_tokens: rawUsage.completion_tokens_details?.reasoning_tokens ?? rawUsage.reasoning_tokens }, { input: 'prompt_tokens', output: 'completion_tokens', cached: 'cached_tokens', reasoning: 'reasoning_tokens' }, 'OpenAI')
   const reasoningContent = typeof message.reasoning_content === 'string' ? message.reasoning_content : undefined
   const toolExtras = Object.fromEntries((Array.isArray(message.tool_calls) ? message.tool_calls : []).flatMap((call: any) => {
     const signature = call.extra_content?.google?.thought_signature
@@ -446,6 +462,8 @@ function normalizeUsage(raw: unknown, fields: { input: string; output: string; c
   const cacheWriteInputTokens = providerMetric(value.cache_creation_input_tokens, `${provider} cache write input tokens`)
   const reasoningTokens = fields.reasoning === undefined ? undefined : providerMetric(value[fields.reasoning], `${provider} reasoning tokens`)
   if (inputTokens !== undefined && cachedInputTokens !== undefined && cachedInputTokens > inputTokens) throw providerResponseError(`${provider} cached input tokens exceed input tokens`)
+  if (inputTokens !== undefined && cacheWriteInputTokens !== undefined && cacheWriteInputTokens + (cachedInputTokens ?? 0) > inputTokens)
+    throw providerResponseError(`${provider} cache reads and writes exceed input tokens`)
   if (inputTokens !== undefined && uncachedInputTokens !== undefined && (uncachedInputTokens > inputTokens || cachedInputTokens !== undefined && cachedInputTokens + uncachedInputTokens !== inputTokens)) throw providerResponseError(`${provider} cache token counts disagree with input tokens`)
   const cost = value.cost === undefined ? undefined : normalizeCost(value.cost, provider)
   return { ...(inputTokens === undefined ? {} : { inputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }), ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), ...(cacheWriteInputTokens === undefined ? {} : { cacheWriteInputTokens }), ...(reasoningTokens === undefined ? {} : { reasoningTokens }), ...(uncachedInputTokens !== undefined ? { uncachedInputTokens } : inputTokens !== undefined && cachedInputTokens !== undefined ? { uncachedInputTokens: inputTokens - cachedInputTokens } : {}), ...(cost === undefined ? {} : { cost }) }

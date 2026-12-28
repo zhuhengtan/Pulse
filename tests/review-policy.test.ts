@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { PulseRuntime, defineLaneProgram } from '@hunterzhu/pulse-runtime'
 import { createModelEffectExecutor, type ProviderAdapter } from '@hunterzhu/pulse-adapters'
 import { createHostModelRouting } from '../packages/server/src/model-routing.js'
+import { reviewEffort } from '../packages/adapters/src/providers/review-policy.js'
 import { ReviewLedger } from '../packages/server/src/review-ledger.js'
 import { runPlanReviewRequest } from '../packages/server/src/index.js'
 
@@ -66,6 +67,22 @@ it('serializes claims, preserves the two-request allowance across restore, and b
     now += 105001
     await expect(new ReviewLedger(path, () => now).claim('other')).rejects.toMatchObject({ code: 'REVIEW_ATTEMPTS_EXHAUSTED' })
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+it('gives loopback Ollama more review time without refreshing either route budget on fallback', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pulse-local-review-ledger-'))
+  const path = join(dir, 'attempts.jsonl')
+  let now = 1000
+  try {
+    const ledger = new ReviewLedger(path, () => now)
+    expect(await ledger.claim('remote',false)).toEqual({attempt:1,timeoutMs:60_000})
+    expect(await ledger.claim('local',true)).toEqual({attempt:1,timeoutMs:240_000})
+    now += 90_000
+    const restored = new ReviewLedger(path, () => now)
+    expect(await restored.claim('remote',true)).toEqual({attempt:2,timeoutMs:15_000})
+    expect(await restored.claim('local',false)).toEqual({attempt:2,timeoutMs:45_000})
+    await expect(restored.claim('local',true)).rejects.toMatchObject({code:'REVIEW_ATTEMPTS_EXHAUSTED'})
+  } finally { await rm(dir,{recursive:true,force:true}) }
 })
 
 it.each(['success', 'truncated', 'schema', 'network', 'authentication', 'refusal', 'exhausted'] as const)('bounds a structured code review without replaying work (%s)', async mode => {
@@ -130,4 +147,18 @@ it('gives a timed-out first attempt a separate 45-second retry and honors parent
     expect((await session.outcome()).status).toBe('cancelled')
     expect(requests).toBe(2)
   } finally { vi.useRealTimers(); execute.dispose(); await rm(dir, { recursive: true, force: true }) }
+})
+
+it('respects Ollama non-thinking profiles and explicit reviewer choices without changing other providers', () => {
+  const routing = createHostModelRouting({
+    activeModel: 'local',
+    activeProvider: { provider:'ollama', defaultModel:'local', reasoningEffort:'none' },
+    activeAdapter: {id:'ollama',name:'local',async executeAttempt(){ throw new Error('unexpected provider call') }},
+  })
+  const candidate = routing.candidates[0]!
+  expect(reviewEffort('ollama',candidate)).toBe('none')
+  expect(reviewEffort('ollama',candidate,'medium')).toBe('medium')
+  expect(reviewEffort('ollama',{...candidate,reasoningEffort:'high'})).toBe('low')
+  expect(reviewEffort('ollama',{...candidate,supportedReasoningEfforts:['low']})).toBe('low')
+  expect(reviewEffort('openai-compatible',candidate)).toBe('low')
 })

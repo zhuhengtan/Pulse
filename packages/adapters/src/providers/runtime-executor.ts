@@ -1,3 +1,6 @@
+import {originalWireIssue,reviewIssue} from './review-wire.js'
+import { workCacheLayout } from './openai-cache.js'
+import { permanentProviderFailure } from './normalize.js'
 import { reviewEffort, type ReviewExecutionPolicy, type ReviewAttemptEvent } from './review-policy.js'
 import { randomUUID } from 'node:crypto'
 import type { EffectExecutor, EffectExecution, JsonValue, LLMRequestProjection, LLMResult, ModelCandidate, ModelRouteRequirements, ModelRouter } from '@hunterzhu/pulse-runtime'
@@ -103,11 +106,35 @@ function candidateMetadata(candidate: ModelCandidate, attempts: Array<{ effectId
   }) }
 }
 
-export function createModelEffectExecutor(config: { reviewPolicy?: ReviewExecutionPolicy; resolveImage?: (ref: string, agentId: string, privacy: LLMRequestProjection['privacy']) => string | Promise<string>; router: ModelRouter; providers: ReadonlyMap<string, ProviderAdapter>; requirements?: ModelRouteRequirements; maxConcurrentByProvider?: Readonly<Record<string, number>>; maxConcurrentByModel?: Readonly<Record<string, number>>; modelBudget?: () => { limit: number; used: number }; beforeProviderAttempt?: (purpose?: string) => Promise<void>; afterProviderAttempt?: (usage: LLMResult['usage'], receiptId?: string, purpose?: string) => Promise<void> }): EffectExecutor & { forkConnectionScope(): EffectExecutor & { dispose(): void } } {
+import type { PrefixComparison } from './request-diagnostics.js'
+export interface AttemptDimensions extends PrefixComparison {
+  contextEstimate?:number
+  contextLimit?:number
+  contextReserve?:number
+  queueWaitMs?: number
+  contextBuildMs?: number
+  providerLatencyMs?: number
+  firstTokenLatencyMs?: number
+  lane: string
+  model: string
+  phase: string
+  retry: boolean
+  standardSol?: boolean
+  apiMode?: string
+  prefixSegments?: Array<{cacheSegment:string; bytes:number; cacheBoundary:number}>
+  cacheBoundaryCount?: number
+  promptVersion?: number
+  cacheMode?: string
+  cacheBreakpoints?: number[]
+  prefixChange?: string
+  reusablePrefixBytes?: number
+}
+
+export function createModelEffectExecutor(config: { reviewPolicy?: ReviewExecutionPolicy; resolveImage?: (ref: string, agentId: string, privacy: LLMRequestProjection['privacy']) => string | Promise<string>; router: ModelRouter; providers: ReadonlyMap<string, ProviderAdapter>; requirements?: ModelRouteRequirements; maxConcurrentByProvider?: Readonly<Record<string, number>>; maxConcurrentByModel?: Readonly<Record<string, number>>; modelBudget?: () => { limit: number; used: number }; beforeProviderAttempt?: (purpose?: string) => Promise<void>; afterProviderAttempt?: (usage: LLMResult['usage'], receiptId?: string, purpose?: string, dimensions?: AttemptDimensions) => Promise<void> }): EffectExecutor & { dispose(): void; forkConnectionScope(): EffectExecutor & { dispose(): void } } {
   const fallback = new ModelFallbackController()
   const providerSlots = new SlotPool(config.maxConcurrentByProvider)
   const modelSlots = new SlotPool(config.maxConcurrentByModel)
-  const scoped = (scope: string): EffectExecutor => async (effect, signal, emitObservation): Promise<EffectExecution> => {
+  const scoped = (scope: string, rejected = new Map<string, Error>()): EffectExecutor => async (effect, signal, emitObservation): Promise<EffectExecution> => {
     if (effect.kind !== 'llm') throw new Error(`UNSUPPORTED_EFFECT_KIND:${effect.kind}`)
     const input = effect.input && typeof effect.input === 'object' && !Array.isArray(effect.input) ? effect.input as Record<string, JsonValue> : {}
     const task = (input.request as unknown as LLMRequestProjection | undefined)?.images?.length ? 'vision' : input.task
@@ -116,6 +143,7 @@ export function createModelEffectExecutor(config: { reviewPolicy?: ReviewExecuti
     const projection = request as unknown as LLMRequestProjection
     const purpose = effect.key?.startsWith('$compact') ? 'compaction' : effect.key?.startsWith('verify-sources') ? 'source-verification' : effect.key?.startsWith('verify-claims') ? 'claim-verification' : effect.key?.startsWith('progress-review') ? 'progress-review' : effect.key === 'safety-review' ? 'approval' : effect.key?.startsWith('verify-task') ? 'final-verification' : effect.key?.startsWith('verify-stage') || task === 'verify' ? 'verification' : task === 'plan' ? 'planning' : 'work'
     let providerAttempts = 0
+    const protocol: Record<string, string> = {}
     const observations: NonNullable<EffectExecution['observations']> = []
     const usage = new Map<string, NonNullable<LLMResult['usage']>>()
     const slotWaitMs = new Map<string, number>()
@@ -139,6 +167,11 @@ export function createModelEffectExecutor(config: { reviewPolicy?: ReviewExecuti
     const canFallback = candidate !== undefined && attemptNo < Math.max(0, maxAttempts) && (effect.retryPolicy?.sameModel !== undefined || candidates[attemptNo] !== undefined)
     const contextExhausted = projection.contextSpec?.contextProtocolVersion === 2 && routeDiagnostics.some(route => route.reasons.length > 0 && route.reasons.every(reason => reason === 'CONTEXT_WINDOW_TOO_SMALL'))
     if (candidate === undefined) return { value: null, status: 'failed', executionState: 'failed', privacy: projection.privacy, error: { code: candidates.length === 0 ? contextExhausted ? 'CONTEXT_BUDGET_EXCEEDED' : 'NO_ELIGIBLE_MODEL' : 'MODEL_ATTEMPT_LIMIT_REACHED', message: candidates.length === 0 ? contextExhausted ? 'Required context exceeds the model window. Settled evidence and checkpoint are retained; reduce context or select a larger model before resuming.' : 'No model candidate satisfies the task, privacy, capability, and context requirements.' : 'No additional routed model candidate is available for this Effect.' }, metadata: { routes: routeDiagnostics as unknown as JsonValue, attempts: [] } }
+    // Scoped to this run, including its parallel lanes. Never retain prompts or key material.
+    const providerStop = 'provider:' + candidate.providerId
+    const modelStop = 'model:' + JSON.stringify([candidate.providerId, candidate.id])
+    const signature = contentHash([candidate.providerId, candidate.id, task, config.router.reasoningEffort(task, candidate.id) ?? candidate.reasoningEffort ?? dynamicRequirements.reasoningEffort ?? null,
+      input.outputSchema ?? null, projection.blocks.filter(b => b.kind === 'tools'), projection.images?.length ?? 0])
     const result = await fallback.execute(effect.id, [candidate], async (attempt) => {
       failedForSchema = false
       const provider = config.providers.get(attempt.candidate.providerId)
@@ -167,10 +200,12 @@ export function createModelEffectExecutor(config: { reviewPolicy?: ReviewExecuti
       try {
         const startedAt = Date.now()
         const usageReceiptId = randomUUID()
+        let requestAt: number | undefined, firstVisibleAt: number | undefined
         const streamAttempt = { no: attemptNo, emitted: false }
         const onObservation = (chunk: string): void => {
           if (reviewKey && requestSignal.aborted) return
           streamAttempt.emitted = true
+          if (chunk && requestAt !== undefined) firstVisibleAt ??= Date.now()
           const observation = { type: 'chunk' as const, data: chunk }
           if (emitObservation) emitObservation(observation)
           else observations.push(observation)
@@ -188,7 +223,11 @@ export function createModelEffectExecutor(config: { reviewPolicy?: ReviewExecuti
         }))
         const hydrated = images === undefined ? projection : { ...projection, images }
         signal.throwIfAborted()
-        const review = reviewKey ? await config.reviewPolicy!.claim(reviewKey) : undefined
+        const prior = rejected.get(providerStop) ?? rejected.get(modelStop) ?? rejected.get(signature)
+        if (prior) throw prior
+        const localOllamaReview = task === 'verify' && attempt.candidate.capabilities.local &&
+          (provider.providerKind ?? provider.id) === 'ollama'
+        const review = reviewKey ? await config.reviewPolicy!.claim(reviewKey, localOllamaReview) : undefined
         if (review) {
           const controller = new AbortController()
           reviewTimer = setTimeout(() => { reviewTimedOut = true; controller.abort() }, review.timeoutMs)
@@ -208,7 +247,26 @@ export function createModelEffectExecutor(config: { reviewPolicy?: ReviewExecuti
         const blocks = budget && projection.contextSpec?.contextProtocolVersion !== 2 ? [...hydrated.blocks, { kind: 'lane' as const, content: `Host model-call ledger: limit=${budget.limit}, used=${budget.used} (including this request), remaining=${Math.max(0, budget.limit - budget.used)}. This is shared by planning, tools' approval reviews, retries, compaction and final verification. Reserve at least two requests for verification. Produce an incremental usable deliverable now; do not spend the remaining allowance on discovery or start another run.` }] : hydrated.blocks
         const reviewBlocks = review && review.attempt > 1 ? [...blocks, { kind: 'lane' as const, content: 'Final bounded verification attempt: return concise visible JSON matching the requested schema. Preserve every material finding. No tools, invented evidence, or execution authorization.' }] : blocks
         const budgeted = budget || review ? { ...hydrated, blocks: reviewBlocks, projectionHash: contentHash(reviewBlocks) } : hydrated
-        const output = assignRuntimeToolCallIds(validateAdapterResult(await abortable(() => provider.executeAttempt({ request: budgeted, connectionKey: `${scope}:${effect.agentId}:${effect.ownerLaneId}`, signal, model: attempt.candidate.id, onRequest: diagnostic => {
+        const dimensions: AttemptDimensions = {
+          queueWaitMs: slotWaitMs.get(attempt.attemptId)!,
+          lane: effect.ownerLaneId, model: attempt.candidate.id, retry: attemptNo > 1,
+          phase: purpose === 'work' && /-turn-\d+$/.test(effect.key)
+            ? (effect.key.endsWith('-turn-1') ? 'worker-first' : 'worker-follow') : purpose,
+        }
+        const normalizedOutput = validateAdapterResult(await abortable(() => provider.executeAttempt({
+          ...(projection.contextSpec?.contextProtocolVersion === 2 ? { diagnosticScope: scope, workPhase: purpose, cacheLayout: workCacheLayout(input.inputs,projection) } : {}), request: budgeted, connectionKey: `${scope}:${effect.agentId}:${effect.ownerLaneId}`, signal, model: attempt.candidate.id, onComparison: comparison => { Object.assign(dimensions,comparison) }, onRequest: diagnostic => {
+          requestAt ??= Date.now()
+          dimensions.contextEstimate=diagnostic.estimatedInputTokens
+          dimensions.contextLimit=attempt.candidate.capabilities.maxContextTokens
+          dimensions.contextReserve=diagnostic.outputReserveTokens ?? routeRequirements.maxOutputTokens ?? 4096
+          dimensions.contextBuildMs = Math.max(0,requestAt-providerStartedAt!)
+          const { apiMode, standardSol, cacheMode, cacheBreakpoints, prefixChange, reusablePrefixBytes } = diagnostic
+          Object.assign(dimensions, { apiMode, standardSol, cacheMode, cacheBreakpoints, prefixChange, reusablePrefixBytes,
+            historyExtensionValid:diagnostic.historyExtensionValid, comparisonScope:diagnostic.comparisonScope, firstChangedSegment:diagnostic.firstChangedSegment, sharedPrefixBytes:diagnostic.sharedPrefixBytes,
+            toolSetDelta:diagnostic.toolSetDelta, cacheBoundaryReason:diagnostic.cacheBoundaryReason, cacheMissCategory:diagnostic.cacheMissCategory,
+            prefixSegments:diagnostic.prefixSegments, cacheBoundaryCount:diagnostic.cacheBoundaryCount, promptVersion:diagnostic.promptVersion })
+          if (diagnostic.apiMode) protocol.apiMode = diagnostic.apiMode
+          if (diagnostic.outputMode) protocol.outputMode = diagnostic.outputMode
           const observation = { type: 'trace' as const, data: { kind: 'context.request', protocol: projection.contextSpec?.contextProtocolVersion ?? 1, segment: projection.contextSpec?.journal?.segment ?? null, reason: projection.contextSpec?.journal?.reason ?? null, ...diagnostic } }
           if (emitObservation) emitObservation(observation); else observations.push(observation)
           if (projection.contextSpec?.contextProtocolVersion === 2 && diagnostic.estimatedInputTokens + (diagnostic.outputReserveTokens ?? routeRequirements.maxOutputTokens ?? 4096) > attempt.candidate.capabilities.maxContextTokens) throw Object.assign(new Error('Prepared provider payload exceeds the model context budget. Checkpoint and settled receipts are retained.'), { code: 'CONTEXT_BUDGET_EXCEEDED', retryable: false })
@@ -220,9 +278,16 @@ export function createModelEffectExecutor(config: { reviewPolicy?: ReviewExecuti
           streamAttempt.no += 1
           streamAttempt.emitted = false
           emitObservation?.({ type: 'trace', data: { kind: 'llm.attempt', task, purpose, modelId: attempt.candidate.id, providerId: attempt.candidate.providerId, attemptNo: streamAttempt.no, fallback: true } })
-        } }) }), signal, Boolean(review))), effect.id)
+        } }) }), signal, Boolean(review)))
+        const output=assignRuntimeToolCallIds(normalizedOutput,effect.id)
+        // onRequest follows request lowering. Adapters without that signal
+        // have no measured wire/first-visible-chunk split.
+        if (requestAt!==undefined) {
+          dimensions.providerLatencyMs = Math.max(0,Date.now()-requestAt)
+          if (firstVisibleAt!==undefined) dimensions.firstTokenLatencyMs = Math.max(0,firstVisibleAt-requestAt)
+        }
         const measuredUsage = { ...(output.usage ?? {}), outputTruncated: output.finishReason === 'length', visibleOutputChars: output.text.length, latencyMs: output.usage?.latencyMs ?? Math.max(0, Date.now() - startedAt), ...(output.usage?.uncachedInputTokens === undefined && output.usage?.inputTokens !== undefined && output.usage.cachedInputTokens !== undefined ? { uncachedInputTokens: Math.max(0, output.usage.inputTokens - output.usage.cachedInputTokens) } : {}) }
-        await config.afterProviderAttempt?.(measuredUsage, usageReceiptId, purpose)
+        await config.afterProviderAttempt?.(measuredUsage, usageReceiptId, purpose, dimensions)
         usage.set(attempt.attemptId, measuredUsage)
         if (output.finishReason === 'length' && input.outputSchema !== undefined) throw Object.assign(new OutputValidationError('adapter', 'OUTPUT_TRUNCATED', 'Model output reached its token limit; incomplete output was rejected.', { outputTokens: output.usage?.outputTokens ?? null, reasoningTokens: output.usage?.reasoningTokens ?? null, visibleOutputChars: output.text.length, maxOutputTokens: routeRequirements.maxOutputTokens ?? config.requirements?.maxOutputTokens ?? null }), { retryable: false })
         if (output.finishReason === 'refusal') { recordFeedback('refused', 0); throw new OutputValidationError('adapter', 'MODEL_REFUSAL', output.refusal ?? 'Provider refused the request.') }
@@ -230,7 +295,10 @@ export function createModelEffectExecutor(config: { reviewPolicy?: ReviewExecuti
           const candidates = output.structured === undefined ? jsonCandidates(output.text) : [output.structured, ...jsonCandidates(output.text)]
           const matched = candidates.find((candidate) => validateJsonSchema(candidate, input.outputSchema as JsonValue))
           if (matched === undefined) {
-            lastSchemaViolation = toJson(candidates[0] ?? output.text)
+            const issue=reviewIssue(normalizedOutput)??originalWireIssue(candidates[0],input.outputSchema)
+            const event={type:'trace' as const,data:{kind:'output.schema_rejected',...issue}}
+            if(emitObservation)emitObservation(event);else observations.push(event)
+            lastSchemaViolation = reviewIssue(normalizedOutput)?toJson(issue):toJson(candidates[0] ?? output.text)
             failedForSchema = true
             recordFeedback('schema_rejected', 0)
             throw new OutputValidationError('structured', 'OUTPUT_SCHEMA_VIOLATION', 'Provider output did not match the declared schema')
@@ -252,6 +320,9 @@ export function createModelEffectExecutor(config: { reviewPolicy?: ReviewExecuti
         const stopped = cause && typeof cause === 'object' && 'code' in cause && /^(?:TASK_MODEL_CALL_BUDGET_|AI_APPROVAL_DENIED|APPROVAL_DENIED|TOOL_CANCELLED)/.test(String(cause.code))
         if (!stopped) recordFeedback('failed', 0)
         if (signal.aborted && !reviewTimedOut) throw modelFallbackError({ retryable: false, localClosed: true, sideEffectState: 'none', cause })
+        if (cause instanceof Error && 'code' in cause && permanentProviderFailure(String(cause.code)) && rejected.size < 64)
+          rejected.set(/^(PROVIDER_HTTP_40[12]|PROVIDER_QUOTA_EXHAUSTED)$/.test(String(cause.code))
+            ? providerStop : /^PROVIDER_HTTP_40[34]$/.test(String(cause.code)) ? modelStop : signature, cause)
         const retryable = cause && typeof cause === 'object' && 'retryable' in cause && typeof (cause as { retryable?: unknown }).retryable === 'boolean' ? (cause as { retryable: boolean }).retryable : true
         throw modelFallbackError({ retryable, localClosed: true, sideEffectState: 'none', cause })
       } finally { if (reviewTimer) clearTimeout(reviewTimer); signal = parentSignal; for (const release of releases.reverse()) release() }
@@ -274,12 +345,12 @@ export function createModelEffectExecutor(config: { reviewPolicy?: ReviewExecuti
       const code = 'schemaRejected' in result ? 'OUTPUT_SCHEMA_VIOLATION' : 'refused' in result ? 'MODEL_REFUSAL' : 'failed' in result ? result.failed.code : result.result.finishReason === 'length' ? 'OUTPUT_TRUNCATED' : undefined
       await config.reviewPolicy!.record({ ...reviewAudit, elapsedMs: Math.max(0, Date.now() - reviewStartedAt), status: code ? 'unavailable' : 'completed', ...(code ? { code } : {}) })
     }
-    if ('schemaRejected' in result) return { value: null, status: 'failed', executionState: 'failed', privacy: projection.privacy, error: { code: 'OUTPUT_SCHEMA_VIOLATION', message: 'Provider output did not match the declared schema.', ...(canFallback ? { retryable: true } : {}) }, metadata: { ...(candidateMetadata(result.candidate, result.attempts, usage, slotWaitMs, routeDiagnostics as unknown as JsonValue) as Record<string, JsonValue>), providerAttempts }, rejectedOutput: { value: result.schemaRejected, privacy: projection.privacy, derivedFrom: [...(effect.derivedFrom ?? [])] } }
-    if ('refused' in result) return { value: null, status: 'failed', executionState: 'failed', privacy: projection.privacy, error: { code: 'MODEL_REFUSAL', message: result.result.refusal ?? 'Provider refused the request.', ...(result.retryable ? { retryable: true } : {}) }, metadata: { ...(candidateMetadata(result.candidate, result.attempts, usage, slotWaitMs, routeDiagnostics as unknown as JsonValue) as Record<string, JsonValue>), providerAttempts } }
-    if ('failed' in result) return { value: null, status: 'failed', executionState: 'failed', privacy: projection.privacy, error: result.failed, metadata: { ...(candidateMetadata(result.candidate, result.attempts, usage, slotWaitMs, routeDiagnostics as unknown as JsonValue) as Record<string, JsonValue>), providerAttempts } }
+    if ('schemaRejected' in result) return { value: null, status: 'failed', executionState: 'failed', privacy: projection.privacy, error: { code: 'OUTPUT_SCHEMA_VIOLATION', message: 'Provider output did not match the declared schema.', ...(canFallback ? { retryable: true } : {}) }, metadata: { ...(candidateMetadata(result.candidate, result.attempts, usage, slotWaitMs, routeDiagnostics as unknown as JsonValue) as Record<string, JsonValue>), ...protocol, providerAttempts }, rejectedOutput: { value: result.schemaRejected, privacy: projection.privacy, derivedFrom: [...(effect.derivedFrom ?? [])] } }
+    if ('refused' in result) return { value: null, status: 'failed', executionState: 'failed', privacy: projection.privacy, error: { code: 'MODEL_REFUSAL', message: result.result.refusal ?? 'Provider refused the request.', ...(result.retryable ? { retryable: true } : {}) }, metadata: { ...(candidateMetadata(result.candidate, result.attempts, usage, slotWaitMs, routeDiagnostics as unknown as JsonValue) as Record<string, JsonValue>), ...protocol, providerAttempts } }
+    if ('failed' in result) return { value: null, status: 'failed', executionState: 'failed', privacy: projection.privacy, error: result.failed, metadata: { ...(candidateMetadata(result.candidate, result.attempts, usage, slotWaitMs, routeDiagnostics as unknown as JsonValue) as Record<string, JsonValue>), ...protocol, providerAttempts } }
     const modelValue = input.outputSchema !== undefined || typeof input.schema === 'string' ? (result.result.structured ?? result.result.text) : result.result
     const value = toJson(modelValue)
-    return { value, privacy: projection.privacy, sideEffectState: 'none', executionState: 'succeeded', metadata: { ...(candidateMetadata(result.candidate, result.attempts, usage, slotWaitMs, routeDiagnostics as unknown as JsonValue) as Record<string, JsonValue>), providerAttempts }, ...(observations.length ? { observations } : {}) }
+    return { value, privacy: projection.privacy, sideEffectState: 'none', executionState: 'succeeded', metadata: { ...(candidateMetadata(result.candidate, result.attempts, usage, slotWaitMs, routeDiagnostics as unknown as JsonValue) as Record<string, JsonValue>), ...protocol, providerAttempts }, ...(observations.length ? { observations } : {}) }
   }
   const fork = () => { const scope = randomUUID(); return Object.assign(scoped(scope), { dispose: () => { for (const provider of config.providers.values()) provider.releaseConnectionScope?.(scope) } }) }
   return Object.assign(fork(), { forkConnectionScope: fork })

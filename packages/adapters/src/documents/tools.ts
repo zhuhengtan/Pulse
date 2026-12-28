@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { resolve } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs'
@@ -42,6 +43,7 @@ type XlsxInput = z.infer<typeof xlsxInput>
 type DocxInput = z.infer<typeof docxInput>
 
 export interface DocxReadOutput {
+  hash: string
   path: string
   text: string
   chars: number
@@ -49,6 +51,7 @@ export interface DocxReadOutput {
 }
 
 export interface PdfReadOutput {
+  hash: string
   path: string
   totalPages: number
   nextPage?: number | null
@@ -62,6 +65,7 @@ export interface PdfReadOutput {
 }
 
 export interface XlsxInspectOutput {
+  hash: string
   path: string
   creator?: string
   title?: string
@@ -117,16 +121,17 @@ export async function readPdf(root: string, input: PdfInput, signal: AbortSignal
       } finally { page.cleanup() }
       if (truncated) break
     }
+    const joinedText = chunks.join('\n\n')
     return {
-      path: input.path,
+      path: input.path, hash: createHash('sha256').update(data).digest('hex'),
       totalPages: pdf.numPages,
       ...(input.offset === undefined ? {} : { nextPage, nextOffset }),
       firstPage,
       lastPage: Math.min(lastPage, firstPage + chunks.length - 1),
       ...(typeof info.Title === 'string' && info.Title ? { title: info.Title.slice(0, 500) } : {}),
       ...(typeof info.Author === 'string' && info.Author ? { author: info.Author.slice(0, 500) } : {}),
-      text: chunks.join('\n\n').slice(0, input.maxChars),
-      truncated,
+      text: joinedText.slice(0, input.maxChars),
+      truncated: truncated || (input.offset === undefined && joinedText.length > input.maxChars),
     }
   } catch (cause) {
     if (cause instanceof ToolError) throw cause
@@ -243,7 +248,6 @@ export async function inspectXlsx(root: string, input: XlsxInput, signal: AbortS
               remaining -= size
             }
             preview!.push({ row: rowNumber, cells })
-            if (remaining <= 0) throw previewLimit
           })
         } catch (cause) { if (cause !== previewLimit) throw cause }
         if (sheet.rowCount >= (input.startRow ?? 1) + input.maxRows) truncated = true
@@ -251,7 +255,7 @@ export async function inspectXlsx(root: string, input: XlsxInput, signal: AbortS
       worksheets.push({ id: sheet.id, name: sheet.name.slice(0, 128), state: String(sheet.state), rowCount, columnCount, ...(preview === undefined ? {} : { preview }) })
     }
     const result: XlsxInspectOutput = {
-      path: input.path,
+      path: input.path, hash: createHash('sha256').update(data).digest('hex'),
       ...(typeof workbook.creator === 'string' ? { creator: workbook.creator.slice(0, 500) } : {}),
       ...(typeof workbook.title === 'string' ? { title: workbook.title.slice(0, 500) } : {}),
       ...(typeof workbook.subject === 'string' ? { subject: workbook.subject.slice(0, 500) } : {}),
@@ -274,7 +278,7 @@ export async function readDocx(root: string, input: DocxInput, signal: AbortSign
   const truncated = fullText.length > input.maxChars
   const text = truncated ? fullText.slice(0, input.maxChars) : fullText
   return {
-    path: input.path,
+    path: input.path, hash: createHash('sha256').update(data).digest('hex'),
     text,
     chars: text.length,
     truncated,
@@ -287,15 +291,15 @@ function manifest(name: string, description: string, inputSchema: Record<string,
 
 const pdfManifest = manifest('document.pdf.read', 'Extract bounded text and metadata from a PDF in the workspace.',
   { type: 'object', required: ['path'], properties: { path: { type: 'string' }, startPage: { type: 'integer', minimum: 1 }, endPage: { type: 'integer', minimum: 1 }, maxChars: { type: 'integer', minimum: 1, maximum: MAX_OUTPUT_CHARS, default: 20_000 } }, additionalProperties: false },
-  { type: 'object', required: ['path', 'totalPages', 'firstPage', 'lastPage', 'text', 'truncated'], properties: { path: { type: 'string' }, totalPages: { type: 'integer' }, firstPage: { type: 'integer' }, lastPage: { type: 'integer' }, title: { type: 'string' }, author: { type: 'string' }, text: { type: 'string' }, truncated: { type: 'boolean' } }, additionalProperties: false })
+  { type: 'object', required: ['path', 'totalPages', 'firstPage', 'lastPage', 'text', 'truncated'], properties: { path: { type: 'string' }, hash: { type: 'string' }, totalPages: { type: 'integer' }, firstPage: { type: 'integer' }, lastPage: { type: 'integer' }, title: { type: 'string' }, author: { type: 'string' }, text: { type: 'string' }, truncated: { type: 'boolean' } }, additionalProperties: false })
 
 const xlsxManifest = manifest('document.xlsx.inspect', 'List workbook metadata and worksheet dimensions; optionally return a bounded cell preview.',
   { type: 'object', required: ['path'], properties: { path: { type: 'string' }, sheet: { type: 'string' }, startRow: { type: 'integer', minimum: 1 }, maxRows: { type: 'integer', minimum: 1, maximum: 100, default: 20 }, maxColumns: { type: 'integer', minimum: 1, maximum: 50, default: 20 } }, additionalProperties: false },
-  { type: 'object', required: ['path', 'sheetCount', 'worksheets', 'truncated'], properties: { path: { type: 'string' }, creator: { type: 'string' }, title: { type: 'string' }, subject: { type: 'string' }, sheetCount: { type: 'integer' }, worksheets: { type: 'array', items: { type: 'object', required: ['id', 'name', 'state', 'rowCount', 'columnCount'], properties: { id: { type: 'integer' }, name: { type: 'string' }, state: { type: 'string' }, rowCount: { type: 'integer' }, columnCount: { type: 'integer' }, preview: { type: 'array', items: { type: 'object', required: ['row', 'cells'], properties: { row: { type: 'integer' }, cells: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }] } } }, additionalProperties: false } } }, additionalProperties: false } }, truncated: { type: 'boolean' } }, additionalProperties: false })
+  { type: 'object', required: ['path', 'sheetCount', 'worksheets', 'truncated'], properties: { path: { type: 'string' }, hash: { type: 'string' }, creator: { type: 'string' }, title: { type: 'string' }, subject: { type: 'string' }, sheetCount: { type: 'integer' }, worksheets: { type: 'array', items: { type: 'object', required: ['id', 'name', 'state', 'rowCount', 'columnCount'], properties: { id: { type: 'integer' }, name: { type: 'string' }, state: { type: 'string' }, rowCount: { type: 'integer' }, columnCount: { type: 'integer' }, preview: { type: 'array', items: { type: 'object', required: ['row', 'cells'], properties: { row: { type: 'integer' }, cells: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }, { type: 'null' }] } } }, additionalProperties: false } } }, additionalProperties: false } }, truncated: { type: 'boolean' } }, additionalProperties: false })
 
 const docxManifest = manifest('document.docx.read', 'Extract bounded text from a Word DOCX document in the workspace.',
   { type: 'object', required: ['path'], properties: { path: { type: 'string' }, maxChars: { type: 'integer', minimum: 1, maximum: MAX_OUTPUT_CHARS, default: 20_000 } }, additionalProperties: false },
-  { type: 'object', required: ['path', 'text', 'chars', 'truncated'], properties: { path: { type: 'string' }, text: { type: 'string' }, chars: { type: 'integer' }, truncated: { type: 'boolean' } }, additionalProperties: false })
+  { type: 'object', required: ['path', 'text', 'chars', 'truncated'], properties: { path: { type: 'string' }, hash: { type: 'string' }, text: { type: 'string' }, chars: { type: 'integer' }, truncated: { type: 'boolean' } }, additionalProperties: false })
 
 const hashSchema = { anyOf: [{ type: 'string', pattern: '^[a-f0-9]{64}$' }, { type: 'null' }] }
 const textSchema = { type: 'string', maxLength: 8_000 }
@@ -346,19 +350,19 @@ export function createDocumentTools(workspaceRoot: string): [
       manifest: { ...pdfManifest, ...shared },
       validateInput: (input) => pdfInput.parse(input),
       execute: (input, context) => readPdf(root, input, context.signal),
-      summarize: (output) => ({ path: output.path, totalPages: output.totalPages, firstPage: output.firstPage, lastPage: output.lastPage, truncated: output.truncated, textPreview: output.text.slice(0, 1_000) }),
+      summarize: (output) => ({ path: output.path, hash: output.hash, totalPages: output.totalPages, firstPage: output.firstPage, lastPage: output.lastPage, truncated: output.truncated, textPreview: output.text.slice(0, 1_000) }),
     },
     {
       manifest: { ...xlsxManifest, ...shared },
       validateInput: (input) => xlsxInput.parse(input),
       execute: (input, context) => inspectXlsx(root, input, context.signal),
-      summarize: (output) => ({ path: output.path, sheetCount: output.sheetCount, worksheets: output.worksheets.map(({ name, rowCount, columnCount, state }) => ({ name, rowCount, columnCount, state })), truncated: output.truncated }),
+      summarize: (output) => ({ path: output.path, hash: output.hash, sheetCount: output.sheetCount, worksheets: output.worksheets.map(({ name, rowCount, columnCount, state }) => ({ name, rowCount, columnCount, state })), truncated: output.truncated }),
     },
     {
       manifest: { ...docxManifest, ...shared },
       validateInput: (input) => docxInput.parse(input),
       execute: (input, context) => readDocx(root, input, context.signal),
-      summarize: (output) => ({ path: output.path, chars: output.chars, truncated: output.truncated, textPreview: output.text.slice(0, 1_000) }),
+      summarize: (output) => ({ path: output.path, hash: output.hash, chars: output.chars, truncated: output.truncated, textPreview: output.text.slice(0, 1_000) }),
     },
     {
       manifest: { ...pptxManifest, ...shared },

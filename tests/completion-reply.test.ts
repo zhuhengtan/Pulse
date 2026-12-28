@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
 import { PulseRuntime, type JsonValue } from '@hunterzhu/pulse-runtime'
-import { cachedCompletionReply, completionFilePaths, completionUserRequest, composeCompletionReply, completionReplyPrompt, completionReplySystem, settleFinalReply, writeCompletionReport, type CompletionReplyInput } from '../packages/server/src/completion-reply.js'
+import { fallbackCompletionReply, projectCompletedTasks, cachedCompletionReply, completionFilePaths, completionUserRequest, composeCompletionReply, completionReplyPrompt, completionReplySystem, settleFinalReply, writeCompletionReport, type CompletionReplyInput } from '../packages/server/src/completion-reply.js'
 import { controllerFromGlobal, fitPlanToBudget, initialController, mergePreparatoryStages, mergeRoutineVerificationStages, planSchema, validatePlan, type PlannedTask } from '../packages/server/src/task-controller/state.js'
 import { buildTaskControllerProgram } from '../packages/server/src/task-controller/program.js'
 import { ModelAttemptBudget } from '../packages/server/src/model-budget.js'
@@ -254,6 +254,25 @@ it('keeps the settled blocker when an incomplete reply claims completion or name
   expect(replaced.text).toContain('Credentials missing')
   expect(replaced.text).not.toContain('UI polish')
 })
+it('keeps preparatory claims about an unsettled write out of the fallback reply', () => {
+  const scan = {
+    id:'scan', goal:'Inspect the existing implementation', status:'passed' as const, kind:'analyze' as const,
+    attempts:1, candidateRef:'result-1', criterionIds:['implementation'], dependsOn:[],
+    scope:{reads:['src/original.ts'],writes:[]},
+  }
+  const edit = {
+    id:'edit',goal:'Extract the implementation',status:'blocked' as const,kind:'edit' as const,attempts:1,
+    criterionIds:['implementation'],dependsOn:['scan'],scope:{reads:[],writes:['src/new.ts']},
+  }
+  const claim = 'The SDK file has been created.'
+  const completed = projectCompletedTasks([scan,edit],()=>claim)
+  const facts = review({presentationVersion:2,status:'incomplete',completed,
+    pending:[{description:edit.goal,reason:'No current write receipt'}]})
+  expect(fallbackCompletionReply(facts)).toContain('No current write receipt')
+  expect(fallbackCompletionReply(facts)).not.toContain(claim)
+  const standalone = projectCompletedTasks([{...scan, deliverableId:'independent-findings'},edit],()=>claim)
+  expect(fallbackCompletionReply({...facts,completed:standalone})).toContain(claim)
+})
 it('preserves the exact delivery, including numbers, wording, unfinished reports and other scripts', async () => {
   const numbers = '部署配置：端口 8080；超时 30 秒；重试 2 次。'
   const changed = await composeCompletionReply(review({ request: '输出完整正文', completed: [{ goal: '配置', text: numbers }] }), async () => result('部署配置：端口 80；超时 3 秒；重试 20 次。'))
@@ -426,18 +445,13 @@ it('keeps an explicit replacement through the plan schema, restored controller, 
   const restored = controllerFromGlobal(JSON.parse(JSON.stringify({ taskController: state })))
   expect(restored?.tasks[1]?.supersedes).toEqual(['draft'])
   expect(restored?.tasks[1]?.deliverableId).toBe('region-report')
-  const source = await readFile(new URL('../packages/server/src/index.ts', import.meta.url), 'utf8')
-  const start = source.indexOf("tasks.filter(task => task.status === 'passed').map(task => {", source.indexOf('const input: CompletionReplyInput'))
-  const end = source.indexOf('\n          pending:', start)
-  const expression = source.slice(start, end).trim().replace(/,$/, '')
-  const project = new Function('tasks', 'runtime', `return ${expression}`) as (this: { resultText: (runtime: unknown, ref: string) => string }, tasks: typeof restored.tasks, runtime: unknown) => CompletionReplyInput['completed']
   const bodies = new Map([['result-draft', unitedStates], ['result-final', germany]])
-  const completed = project.call({ resultText: (_runtime, ref) => bodies.get(ref) ?? '' }, restored!.tasks, {})
+  const completed = projectCompletedTasks(restored!.tasks,ref => bodies.get(ref))
   expect(completed[1]?.supersedes).toEqual(['draft'])
   const reply = await composeCompletionReply({ request: '起草地区报告，再复核并给出修订后的最终版，只交付终稿', status: 'accepted', completed, pending: [], checks: [], files: [], internalIds: [] }, async () => result(germany))
   expect(reply).toMatchObject({ source: 'model', text: germany })
   expect(reply.text).not.toContain(unitedStates)
-  const dependencyOnly = project.call({ resultText: (_runtime, ref) => bodies.get(ref) ?? '' }, restored!.tasks.map(task => ({ ...task, supersedes: undefined })), {})
+  const dependencyOnly = projectCompletedTasks(restored!.tasks.map(({supersedes, ...task}) => task),ref => bodies.get(ref))
   const retained = await composeCompletionReply({ request: '起草地区报告，再复核并给出修订后的最终版，只交付终稿', status: 'accepted', completed: dependencyOnly, pending: [], checks: [], files: [], internalIds: [] })
   expect(retained.text).toContain(unitedStates)
   expect(retained.text).toContain(germany)
@@ -518,12 +532,8 @@ it('does not let an undeclared delivery inherit another identity during replacem
   const repair = { id: 'fix', kind: 'edit' as const, deliverableId: 'a', goal: '修复实现', check: '实现已修复', criterionIds: ['a'], dependsOn: ['inspect'] }
   const revised = { id: 'final', kind: 'analyze' as const, deliverableId: 'a', goal: '修订终稿', check: '终稿已提供', criterionIds: ['a'], dependsOn: ['fix'], supersedes: ['fix'] }
   expect(mergePreparatoryStages([prep, repair, revised]).map(task => task.id)).toEqual(['inspect', 'fix', 'final'])
-  const source = await readFile(new URL('../packages/server/src/index.ts', import.meta.url), 'utf8')
-  const start = source.indexOf("tasks.filter(task => task.status === 'passed').map(task => {", source.indexOf('const input: CompletionReplyInput'))
-  const expression = source.slice(start, source.indexOf('\n          pending:', start)).trim().replace(/,$/, '')
-  const project = new Function('tasks', 'runtime', `return ${expression}`) as (this: { resultText: (runtime: unknown, ref: string) => string }, tasks: PlannedTask[], runtime: unknown) => CompletionReplyInput['completed']
   const texts = new Map([['result-draft-a', 'A初稿：美国。'], ['result-service-b', 'B独立说明：负责计费。'], ['result-final-a', 'A终稿：德国。']])
-  const completed = project.call({ resultText: (_runtime, ref) => texts.get(ref) ?? '' }, fitted.map(task => ({ ...task, status: 'passed' as const, attempts: 1, evidenceRefs: [], candidateRef: `result-${task.id}` })), {})
+  const completed = projectCompletedTasks(fitted.map(task => ({ ...task, status: 'passed' as const, attempts: 1, evidenceRefs: [], candidateRef: `result-${task.id}` })),ref => texts.get(ref))
   const facts: CompletionReplyInput = { request: '保留B独立说明，并只交付A修订后的终稿', status: 'accepted', completed, pending: [], checks: [], files: [], internalIds: [] }
   const reply = await composeCompletionReply(facts, async () => result('A终稿：德国。'))
   expect(reply.text).toContain('负责计费')
@@ -568,4 +578,87 @@ it('preserves unresolved refusal and native failed assertions when the last reco
   expect(reply.text).toContain('APPROVAL_DENIED')
   expect(reply.text).toContain('duplicate-summary')
   expect(reply.text).toContain('unknown-price')
+})
+
+it('keeps the requested comparison when an accepted answer has a trailing receipt list', async () => {
+  const facts = input({presentationVersion: 2, request: '请在答复中说明结果和估计值差多少。', completed:[
+    {goal:'比较结果',text:'实际 210，较估计 1,800 少 1,590。ResultRefs：回读 `result-123`。'}
+  ]})
+  const reply = await composeCompletionReply(facts)
+  expect(reply.text).toContain('少 1,590')
+  expect(reply.text).not.toMatch(/result-123|ResultRefs/i)
+})
+
+it('keeps the answer to an incomplete dataset when citations are inline', async () => {
+  const facts = input({presentationVersion: 2, request:'答复必须列出所需文件。', completed:[
+    {goal:'输出缺口',text:'全量总数未知。所需文件：north.json。已写入 gaps.json（写入 `result-123`，回读 `result-123`）。'}
+  ]})
+  const reply = await composeCompletionReply(facts, async () => result('已完成。'))
+  expect(reply.text).toContain('全量总数未知')
+  expect(reply.text).toContain('north.json')
+  expect(reply.text).not.toContain('result-123')
+})
+
+it('leads with delivery, omits planning instructions and keeps all verified facts without another summary', async () => {
+  const generate = vi.fn()
+  const reply = await composeCompletionReply(input({presentationVersion:2,request:'请说明修复结果和风险',completed:[
+    {goal:'调查但不要写入',preparatory:true,text:'旧版本缺少检查。'},
+    {goal:'现在修改并验证',text:'已修复。仍有集成风险。\nResultRefs: result-5, result-123'},
+  ]}),generate)
+  expect(reply.text.startsWith('已修复。仍有集成风险。')).toBe(true)
+  expect(reply.text).toContain('旧版本缺少检查')
+  expect(reply.text).not.toMatch(/不要写入|现在修改|ResultRefs|result-5/)
+  expect(generate).not.toHaveBeenCalled()
+})
+
+it('collapses repeated file status paragraphs while keeping intentional repeated content',async()=>{
+  const line='已通过校验，净额为 27。'
+  const facts=input({presentationVersion:2,request:'说明净额',completed:[{goal:'核算',text:line+'\n\n'+line+'\n\n待确认单位。'}]})
+  const rendered=await composeCompletionReply(facts)
+  expect(rendered.text.match(/净额/g)).toHaveLength(1)
+  expect(rendered.text).toContain('待确认单位')
+  expect((await composeCompletionReply({...facts,request:'逐字回复原文'})).text.match(/净额/g)).toHaveLength(2)
+})
+
+it('keeps a denied operation clear without duplicating unfinished instructions or internal reasons',()=>{
+  const reason='APPROVAL_DENIED: Manual approval denied or cancelled. Operation not executed.'
+  const reply=fallbackCompletionReply(input({presentationVersion:2,status:'incomplete',completed:[],files:[],pending:[{description:'核实结果。',reason},{description:'核实结果。',reason}]}))
+  expect(reply).toContain('人工授权未通过')
+  expect(reply.match(/核实结果/g)).toHaveLength(1)
+  expect(reply).toContain('APPROVAL_DENIED')
+  expect(reply).not.toMatch(/。。|Manual approval denied or cancelled/)
+})
+
+it('includes requested conclusions in a fallback even when delivering a document',()=>{
+  const reply=fallbackCompletionReply(input({presentationVersion:2,request:'写入 notes.md 并简述结论、依据和局限。',files:['/workspace/notes.md'],completed:[{goal:'整理资料',text:'截止日内只有两个版本满足条件，另一个版本未生效。'}]}))
+  expect(reply).toContain('两个版本')
+  expect(reply).toContain('notes.md')
+})
+
+it('keeps numeric findings when an inline receipt is mixed into the sentence',()=>{
+  const completed=[{goal:'核查',text:'实际收入 1,003 元，见 result-123，净额 986 元。'}]
+  const reply=fallbackCompletionReply(input({presentationVersion:2,request:'简述结论及风险',completed}))
+  expect(reply).toContain('1,003')
+  expect(reply).toContain('986')
+  expect(reply).not.toContain('result-123')
+  expect(fallbackCompletionReply(input({presentationVersion:2,request:'请说明 result-123 的结论',completed}))).toContain('result-123')
+})
+
+it('removes a worker citation line before Host attachments, keeping figures and files', () => {
+  const body = '净额 721。\n\nResultRefs: result-1, result-123, result-2\n\n已落盘文件 report.md'
+  for (const status of ['accepted','cancelled'] as const) {
+    const text = fallbackCompletionReply(input({status,presentationVersion:2,request:'说明净额',completed:[{goal:'核对', text:body}]}))
+    expect(text).toContain('净额 721')
+    expect(text).toContain('report.md')
+    expect(text).not.toMatch(/ResultRefs|result-\d/)
+  }
+})
+
+it('condenses repeated dependent stage failures and retains an independent blocker', () => {
+  const gap = 'NO_PROGRESS: The same correction produced no new verifiable evidence.'
+  const text = fallbackCompletionReply(input({status:'incomplete',presentationVersion:2,completed:[],
+    pending:[{description:'生成报告',reason:gap}],blockers:['phase-a: '+gap+' phase-b: '+gap, '另缺收据']}))
+  expect(text.match(/停止重复尝试/g)).toHaveLength(1)
+  expect(text).not.toContain('NO_PROGRESS')
+  expect(text).toContain('另缺收据')
 })

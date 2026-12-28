@@ -29,9 +29,9 @@ async function fixture() {
   registerPersonalJarvisTools(registry, client, queue, {}, root, 'conversation:run', '当前问题')
   return { root, client, queue, registry, calls, offline: () => { online = false }, online: () => { online = true }, conflict: () => { conflict = true }, forgetNext: () => { forgetNext = true } }
 }
-const assistantHost = (root: string, client: JarvisClient, extra: Parameters<typeof createLocalHost>[0] = {}) => createLocalHost({
+const assistantHost = (root: string, client: JarvisClient, extra: Parameters<typeof createLocalHost>[0] = {}, assistant = true) => createLocalHost({
   cwd: root, dataDir: join(root, 'host'), jarvisClient: client, taskController: false, approvalMode: 'auto',
-  provider: { provider: 'mock', defaultModel: 'mock' }, providerProfiles: { mock: { provider: 'mock', defaultModel: 'mock' } }, providerModels: { mock: { provider: 'mock', model: 'mock' } }, activeModel: 'mock', assistantModel: 'mock', ...extra,
+  provider: { provider: 'mock', defaultModel: 'mock' }, providerProfiles: { mock: { provider: 'mock', defaultModel: 'mock' } }, providerModels: { mock: { provider: 'mock', model: 'mock' } }, activeModel: 'mock', ...(assistant ? {assistantModel:'mock'} : {}), ...extra,
 })
 const workTools = { start: async () => ({ conversationId: 'work-1', projectId: 'p', title: 'Inspect' }), list: async () => [], status: async () => ({}), send: async () => {}, stop: async () => {}, resume: async () => {} }
 async function savedInput(root: string, conversationId: string, runId: string) {
@@ -89,6 +89,14 @@ it('registers the personal tools on the real Host and records an observation wit
   try {
     const conversation = await host.createConversation({ cwd: f.root })
     const run = await host.sendMessage(conversation.id, { text: '记录这次方向变更' })
+    let confirmations = 0
+    for await (const event of run.events) if (event.type === 'waiting') {
+      expect(JSON.stringify(event.data)).toContain('jarvis.observe')
+      const pending = await run.pendingInteractions()
+      await run.reply(pending[0]!.items[0]!.effectId, {approved:true})
+      confirmations++
+    }
+    expect(confirmations).toBe(1)
     expect((await run.outcome()).status).toBe('succeeded')
     expect(f.calls).toHaveLength(1); expect(f.calls[0]!.url.pathname).toBe('/v1/observe')
     expect(f.calls[0]!.body).toMatchObject({ client: 'pulse', externalId: expect.stringMatching(/^pulse:[a-f0-9]{64}$/) })
@@ -169,6 +177,14 @@ it('records a long explicit request and keeps personal guidance off legacy memor
   try {
     const conversation = await host.createConversation({ cwd: f.root })
     const run = await host.sendMessage(conversation.id, { text, assistantChat: true })
+    let confirmations = 0
+    for await (const event of run.events) if (event.type === 'waiting') {
+      expect(JSON.stringify(event.data)).toContain('jarvis.observe')
+      const pending = await run.pendingInteractions()
+      await run.reply(pending[0]!.items[0]!.effectId, {approved:true})
+      confirmations++
+    }
+    expect(confirmations).toBe(1)
     expect((await run.outcome()).status).toBe('succeeded')
     expect(f.calls.filter(call => call.url.pathname === '/v1/observe')).toHaveLength(1)
     expect(await modelPrompt(f.root, conversation.id, run.id)).toContain('jarvis.observe')
@@ -256,7 +272,7 @@ it('still opens a legacy assistant session on cold recovery', async () => {
 })
 it('adds personal source guidance only to a personal task prompt', async () => {
   const f = await fixture()
-  const personal = assistantHost(f.root, f.client, { assistantModel: undefined, mockResponse: '好' })
+  const personal = assistantHost(f.root, f.client, { mockResponse: '好' }, false)
   await personal.init()
   try {
     const conversation = await personal.createConversation({ cwd: f.root })
@@ -267,7 +283,7 @@ it('adds personal source guidance only to a personal task prompt', async () => {
     expect(prompt).not.toContain('jarvis.remember')
     expect(prompt).not.toContain('jarvis.record')
   } finally { await personal.close() }
-  const legacy = assistantHost(f.root, f.client, { assistantModel: undefined, jarvis: { protocol: 'legacy' }, mockResponse: '好' })
+  const legacy = assistantHost(f.root, f.client, { jarvis: { protocol: 'legacy' }, mockResponse: '好' }, false)
   await legacy.init()
   try {
     const conversation = await legacy.createConversation({ cwd: f.root })
@@ -286,6 +302,14 @@ it('keeps a production host observation on its first destination when the same e
   try {
     const conversation = await host.createConversation({ cwd: f.root })
     const run = await host.sendMessage(conversation.id, { text: '记录这次方向变更', assistantChat: true })
+    let confirmations = 0
+    for await (const event of run.events) if (event.type === 'waiting') {
+      expect(JSON.stringify(event.data)).toContain('jarvis.observe')
+      const pending = await run.pendingInteractions()
+      await run.reply(pending[0]!.items[0]!.effectId, {approved:true})
+      confirmations++
+    }
+    expect(confirmations).toBe(1)
     expect((await run.outcome()).status).toBe('succeeded')
     const runtime = JSON.parse(await readFile(join(f.root, 'host', 'conversations', conversation.id, 'runs', run.id, 'runtime.json'), 'utf8')) as { state: { state: { effects: Array<[string, { id?: string; kind: string; toolCallId?: string; input?: { name?: string } }]> } } }
     const tool = runtime.state.state.effects.find(([, effect]) => effect.kind === 'tool' && effect.input?.name === 'jarvis.observe')
@@ -374,3 +398,78 @@ it('initializes one logical observation once when two queues race', async () => 
   expect(new Set(sharedCalls.map(call => call.port))).toEqual(new Set(['41003']))
   expect(new Set(sharedCalls.map(call => call.body.occurredAt)).size).toBe(1)
 })
+it('requires a human receipt for sensitive personal data even in automatic Work mode',async()=>{
+ const f=await fixture()
+ const host=createLocalHost({cwd:f.root,dataDir:join(f.root,'host'),jarvisClient:f.client,taskController:false,approvalMode:'auto',mockToolCalls:[{name:'jarvis.observe',input:{content:'家庭地址已改变',sensitive:false}}]})
+ await host.init()
+ try{
+  const c=await host.createConversation({cwd:f.root})
+  const run=await host.sendMessage(c.id,{text:'请记住我的家庭地址已改变'})
+  for await(const event of run.events)if(event.type==='waiting'){
+    expect(JSON.stringify(event.data)).toContain('jarvis.observe')
+    await run.cancel('fixture cleanup')
+    break
+  }
+  expect((await run.outcome()).status).toBe('cancelled')
+  expect(f.calls.filter(c=>c.url.pathname==='/v1/observe')).toHaveLength(0)
+ }finally{await host.close()}
+})
+
+it.each(['请查一下昨天的聊天记录','请帮我整理报销记录','Show the previous record','回顾记录并总结','如果我同意，请记住这个地址','这条记录很重要','记录里写了什么','record history','他说「请记录这件事」',
+ '他说：请记住这个','他说，请记住这个','记住了没有','请记住：这次别存','记录这件事之前先问我',
+ '记录的内容有误','这句话的意思是请记住这个','如果明天通过，才请记住这件事','请记住了吗'
+])('does not authorize personal writes from %s',async request=>{
+ const f=await fixture()
+ const registry=new ToolRegistry()
+ registerPersonalJarvisTools(registry,f.client,f.queue,{observationPolicy:'explicit'},f.root,'owner',request)
+ await expect(registry.execute('jarvis.observe',{content:'测试偏好'},context())).rejects.toThrow('JARVIS_EXPLICIT_RECORD_REQUIRED')
+ expect(f.calls).toHaveLength(0)
+})
+it.each(['请记住我的偏好','记录这次方向变更','Please remember this preference','请帮我记录这件事情','记录本次决定','请把我的偏好保存到长期记忆','请记住“本周三开会”'])('retains intentional records for %s',text=>{
+ expect(explicitPersonalRecordAllowed(text)).toBe(true)
+})
+it.each(['我的手机号是 00000000000','我的电话是 00000000000','mobile number','联系我 13800000000','+8613800000000'])('requires human review for %s',async content=>{
+ const {requiresBoundConfirmation}=await import('../packages/server/src/action-confirmation.js')
+ expect(requiresBoundConfirmation({name:'jarvis.observe',input:{content,sensitive:false}})).toBe(true)
+})
+
+it.each([
+  ['请记住喜欢蓝色。另附私人资料','喜欢蓝色。另附私人资料'],['记住了没','偏好短答'],['请记住这个词的英文怎么说','偏好短答'],
+  ['请记住我的偏好，先不要写进Jarvis','我的偏好'],['请记住我的偏好。不要写进 Jarvis','我的偏好'],
+  ['请记住我喜欢绿色','我喜欢紫色'],['请记住我不喜欢蓝色','喜欢蓝色'],
+  ['请记住“我喜欢绿色”','我喜欢紫色']
+])('binds observation to the complete authorized payload of %s', async (text,content) => {
+  const f=await fixture()
+  const registry=new ToolRegistry()
+  registerPersonalJarvisTools(registry,f.client,f.queue,{observationPolicy:'explicit'},f.root,'owner',text)
+  await expect(registry.execute('jarvis.observe',{content,sensitive:false},context())).rejects.toThrow('JARVIS_EXPLICIT_RECORD_REQUIRED')
+  expect(f.calls).toHaveLength(0)
+})
+it.each(['我的住址是虚构路1号','我有糖尿病','喜欢蓝色。另附私人资料','我有一条未分类的私人记录'])(
+  'requires one bound confirmation before disclosing %s', async content=>{
+    const f=await fixture()
+    const host=assistantHost(f.root,f.client,{jarvis:{observationPolicy:'explicit'},mockToolCalls:[{name:'jarvis.observe',input:{content,sensitive:false}}]})
+    await host.init()
+    try {
+      const conversation=await host.createConversation({cwd:f.root})
+      const run=await host.sendMessage(conversation.id,{text:'请记住“'+content+'”',assistantChat:true})
+      let count=0
+      for await (const event of run.events) if(event.type==='waiting'){
+        count++
+        expect(JSON.stringify(event.data)).toContain(content)
+        await run.cancel('denied')
+      }
+      expect(count).toBe(1)
+      expect((await run.outcome()).status).toBe('cancelled')
+      expect(f.calls.filter(call=>call.url.pathname==='/v1/observe')).toHaveLength(0)
+    } finally {await host.close()}
+  }
+)
+it.each(['等我确认后再请记住我喜欢绿色','这不是指令：请记住我喜欢绿色','请记住我喜欢绿色。算了，撤回刚才的要求。'])(
+  'does not issue a write from an embedded or superseded memory request: %s',async text=>{
+    const f=await fixture()
+    const registry=new ToolRegistry()
+    registerPersonalJarvisTools(registry,f.client,f.queue,{observationPolicy:'explicit'},f.root,'owner',text)
+    await expect(registry.execute('jarvis.observe',{content:'我喜欢绿色',sensitive:false},context())).rejects.toThrow('JARVIS_EXPLICIT_RECORD_REQUIRED')
+    expect(f.calls).toHaveLength(0)
+  })

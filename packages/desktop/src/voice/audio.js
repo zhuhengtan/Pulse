@@ -28,6 +28,7 @@ async function playNext() {
     const bytes = Uint8Array.from(atob(chunk.audio), ch => ch.charCodeAt(0));
     playbackUrl = URL.createObjectURL(new Blob([bytes], { type: chunk.mime }));
     const current = player = new Audio(playbackUrl);
+    current.playbackRate=Math.min(1.5,Math.max(.6,chunk.rate||1));
     current.onended = () => { if (player !== current || speechId !== id) return; releasePlayer(); window.voiceAudio.send({ type: 'chunk-played', id, sequence: chunk.sequence }); void playNext(); };
     current.onerror = () => { if (player !== current || speechId !== id) return; const error = current.error?.message || '音频播放失败'; stopPlayback(); window.voiceAudio.send({ type: 'playback-error', id, error }); };
     const routeGeneration = outputGeneration;
@@ -57,7 +58,7 @@ window.voiceAudio.receive(async command => {
       stream = acquired; context = new AudioContext({ sampleRate: 16000 }); await context.resume();
       if (generation !== captureGeneration) return;
       source = context.createMediaStreamSource(stream);
-      processor = context.createScriptProcessor(4096, 1, 1);
+      processor = context.createScriptProcessor(1024, 1, 1);
       processor.onaudioprocess = event => {
         if (generation !== captureGeneration) return;
         const input = event.inputBuffer.getChannelData(0), ratio = context.sampleRate / 16000;
@@ -70,6 +71,7 @@ window.voiceAudio.receive(async command => {
       await reportDevices();
     } else if (command.type === 'select-output') await selectOutput(command.deviceId ?? '');
     else if (command.type === 'enumerate-devices') await reportDevices();
+    else if(command.type==='duck'){if(player)player.volume=command.active ? .16 : 1;}
     else if (command.type === 'stop') stopPlayback();
     else if (command.type === 'close') await closeAudio();
     else if (command.type === 'speech-start') { stopPlayback(); speechId = command.id; receiving = true; legacy = false; }

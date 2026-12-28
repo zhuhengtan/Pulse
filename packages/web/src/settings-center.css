@@ -1,0 +1,198 @@
+/* Shared settings surfaces. Portals are scoped by rootClassName. */
+:where(.settings-shell,.sc-modal,.sc-drawer,.archive-shell) {
+  --sc-size: calc(var(--work-body-font-size,15px) - 1px);
+  --sc-note: calc(var(--sc-size) - 1px);
+  --sc-code: 13px;
+  --sc-info: color-mix(in srgb, #2382f6 76%, var(--ink));
+  --sc-good: color-mix(in srgb, #15a569 72%, var(--ink));
+  --sc-warn: color-mix(in srgb, #ec8b14 70%, var(--ink));
+}
+[data-code-scale=large] :is(.settings-shell,.sc-drawer) { --sc-code:16px }
+[data-code-scale=compact] :is(.settings-shell,.sc-drawer) { --sc-code:12px }
+.settings-shell .settings-nav { gap:10px; padding:16px 14px; padding-top:calc(16px + var(--pulse-safe-top,0px)) }
+.settings-shell .settings-nav-header { height:38px; padding:0; flex-shrink:0 }
+.settings-shell .sc-search.ant-input-affix-wrapper { min-height:36px; background:var(--panel); border-radius:8px; gap:4px }
+.settings-shell .settings-nav nav { display:block; flex:1; overscroll-behavior:contain }
+.sc-group h2 { margin:16px 10px 5px; font-weight:540; font-size:12px; color:var(--muted) }
+.sc-group:first-child h2 { margin-top:6px }
+.settings-shell .settings-nav .sc-group button {
+  width:100%; height:auto; min-height:36px; justify-content:flex-start; color:var(--ink); font-size:var(--sc-size);
+  padding:6px 11px; gap:10px; white-space:normal; line-height:1.5; box-shadow:none
+}
+.settings-shell .sc-group button>.anticon { color:var(--muted) }
+.settings-shell .sc-group button:hover { background:var(--soft) }
+:root .settings-shell .settings-nav .sc-group button.active { background:color-mix(in srgb,var(--ink) 8%,transparent); color:var(--ink) }
+.sc-group button i { margin-left:auto }
+.sc-group small { display:block; color:var(--muted); font-size:12px }
+.settings-shell .settings-content { overflow-wrap:anywhere; line-height:1.5; font-size:var(--sc-size); scroll-padding-block:20px 130px }
+.settings-shell .settings-content > * { width:min(860px,100%); margin-inline:auto; min-width:0 }
+.settings-shell .settings-content-header { padding-bottom:0; border:0; margin-bottom:24px }
+.settings-shell .settings-content-header h1,.archive-shell .archive-header h1 { font-size:26px; font-weight:620; line-height:1.28 }
+.settings-shell .settings-content-header p,.settings-shell .settings-content small,.sc-drawer small,
+.settings-shell .editor-section p,.settings-shell .settings-meta { color:var(--muted); font-size:var(--sc-note); line-height:1.55 }
+.settings-shell :is(.sc-stack,.specialized-editor,.advanced-editor),.settings-shell .voice-settings {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:24px; padding:0; align-content:start
+}
+.settings-shell :is(.sc-stack,.specialized-editor) > * { min-width:0; margin-block:0 }
+.sc-section>header,.sc-row,.sc-choice,.sc-fold>summary,.sc-overview { display:flex; align-items:center; gap:14px }
+.sc-section>header { justify-content:space-between; margin:0 2px 9px }
+.settings-shell .settings-content :is(.sc-section h2,.editor-section h2,.route-card h2,.ant-card-head-title,.skill-manager h2),.sc-drawer h3 {
+  color:var(--ink); font-size:var(--sc-size); font-weight:620; margin:0
+}
+.settings-shell .settings-content :is(.sc-panel,.editor-section,.sc-fold,.skill-manager,.sc-notice,.sc-empty,.ant-card.settings-card,.sc-save,.voice-footer,.device-list,.device-connect),
+.sc-group+.sc-empty,.archive-shell .archive-list {
+  background:var(--panel); border:1px solid var(--line); border-radius:12px; box-shadow:none; color:var(--ink)
+}
+.settings-shell .settings-content :is(.sc-panel,.sc-plugin)>.sc-fold { border:0; border-radius:0 }
+.settings-shell .settings-content :is(.sc-panel,.sc-fold) { overflow:clip }
+.settings-shell .settings-content :is(.editor-section,.skill-manager,.device-connect,.sc-body,.sc-notice,.ant-card.settings-card>.ant-card-body) { padding:16px 18px }
+.settings-shell .settings-content .ant-card.settings-card { margin:0; padding:0; font-size:var(--sc-size) }
+.settings-shell .settings-content .ant-card.settings-card .ant-card-head { padding:0 18px; min-height:46px; border-color:var(--line) }
+.settings-shell .settings-content :is(.editor-section,.sc-body) { display:grid; grid-template-columns:minmax(0,1fr); gap:12px }
+.settings-shell .editor-section p,.settings-shell .sc-body p,.settings-shell .editor-section-head { margin:0 }
+.settings-shell :is(.sc-row,.sc-choice,.sc-fold>summary,.sc-panel>.toggle-control) { padding:14px 18px; min-height:54px; margin:0; border:0 }
+.settings-shell :is(.sc-row,.sc-fold>summary)>:first-child { flex:1; min-width:0 }
+.settings-shell :is(.sc-row,.sc-choice,.sc-fold,.toggle-control) strong { font-size:var(--sc-size); font-weight:540 }
+.settings-shell :is(.sc-row,.sc-choice) small { display:block; margin-top:3px }
+.settings-shell .settings-content :is(.sc-panel,.sc-plugin,.sc-fold) > * + *, .settings-shell .sc-choice+.sc-choice,
+.settings-shell .editor-section .toggle-control+.toggle-control { border-top:1px solid var(--line) }
+.settings-shell .sc-choice { cursor:pointer }
+.sc-choice input { height:16px; width:16px; accent-color:var(--ink); flex:none; margin:0 }
+.sc-overview { padding:22px; gap:18px }
+.settings-shell .settings-content .sc-panel.sc-overview > * { border:0 }
+.sc-mark { display:grid; place-items:center; color:var(--sc-info); background:color-mix(in srgb,var(--sc-info) 10%,var(--panel)); width:48px; height:48px; border-radius:13px; flex:none }
+.settings-shell .sc-overview h2 { font-size:calc(var(--sc-size) + 6px); margin:0; line-height:1.3; font-weight:620 }
+.settings-shell .sc-overview p { color:var(--muted); font-size:var(--sc-note); margin:5px 0 0 }
+.sc-fold>summary { list-style:none; color:var(--ink); cursor:pointer }
+.sc-fold>summary::-webkit-details-marker { display:none }
+.sc-fold>summary>.anticon { color:var(--muted); transition:transform .15s }
+.sc-fold[open]>summary>.anticon { transform:rotate(90deg) }
+.sc-fold>summary:hover,.sc-choice:hover { background:var(--surface-subtle,var(--soft)) }
+.settings-shell .sc-fold>summary>span:not(.anticon) { max-width:50%; text-align:right }
+.sc-status { font-size:var(--sc-note); color:var(--muted); font-weight:510 }
+.sc-status[data-tone=warn] { color:var(--sc-warn) }
+.sc-status[data-tone=info] { color:var(--sc-info) }
+.sc-status[data-tone=good] { color:var(--sc-good) }
+.sc-status[data-tone=bad],.settings-shell .sc-problem { color:var(--danger-text) }
+.sc-plugin { position:relative }
+.settings-shell .sc-plugin>.ant-switch { position:absolute; right:47px; top:16px; border:0 }
+.settings-shell .sc-plugin summary .sc-status { margin-right:68px }
+.settings-shell .sc-policy { margin-top:24px }
+.settings-shell .sc-empty,.archive-shell .sc-empty,.settings-shell .editor-empty { text-align:center; color:var(--muted); padding:22px 12px; font-size:var(--sc-note) }
+.settings-shell .settings-content .sc-save,.settings-shell .settings-content .voice-footer {
+  background:var(--panel); position:sticky; bottom:0; z-index:5; padding:10px 14px; margin:24px auto 0;
+  display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-height:60px; box-shadow:0 5px 24px #0000000a
+}
+.sc-save>span::before { content:""; display:inline-block; background:var(--sc-warn); width:7px; height:7px; margin-right:7px; border-radius:50% }
+.sc-save .sc-problem,.sc-save .sc-changes { flex-basis:100%; font-size:var(--sc-note); text-align:left }
+.settings-shell .settings-content .sc-save .sc-problem { color:var(--danger-text) }
+:is(.settings-shell,.sc-drawer,.sc-modal,.archive-shell) :is(.ant-btn,.ant-input,.ant-input-number,.ant-select-selector,button:not(.ant-switch,.icon-button,.ant-modal-close)) { border-radius:8px }
+:root :is(.settings-shell,.sc-modal,.sc-drawer) :is(button.settings-primary,button.ant-btn-primary:not(.ant-btn-dangerous)):not(:disabled) {
+  background:var(--action-bg); color:var(--action-fg); border-color:var(--action-bg); box-shadow:none
+}
+:is(.settings-shell,.sc-drawer,.sc-modal) :is(button,summary,[data-setting]):focus-visible,.sc-themes label:focus-within .sc-window,.sc-segments label:focus-within span {
+  outline:2px solid var(--sc-info); outline-offset:-2px
+}
+.sc-themes { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:18px; padding:20px }
+.sc-themes label,.sc-segments label { position:relative; cursor:pointer; text-align:center }
+.sc-themes input,.sc-segments input { position:absolute; opacity:0; width:1px }
+.sc-window {
+  --preview:#fff; --rail:#ebedef; --copy:#c5cad1; --high:#5e6772;
+  display:block; position:relative; width:100%; height:clamp(68px,10vw,120px);
+  border-radius:9px; margin-bottom:9px; border:1px solid var(--line);
+  background:linear-gradient(to right,var(--rail) 27%,var(--preview) 27%); overflow:hidden
+}
+[data-preview=dark] .sc-window { --rail:#23252a; --preview:#32353b; --copy:#646975; --high:#e9ebef }
+[data-preview=system] .sc-window { background:linear-gradient(to right,var(--rail) 27%,#fff 27% 50%,#32353b 50%); --copy:linear-gradient(to right,#c5cad1 21%,#646975 21%) }
+.sc-window:before,.sc-window:after,.sc-window i { position:absolute; content:""; border-radius:4px; left:34%; top:24%; width:28%; height:6%; background:var(--high) }
+.sc-window:after { top:45%; width:54%; background:var(--copy); height:5% }
+.sc-window i:first-child { top:62%; width:45%; background:var(--copy); height:5% }
+.sc-window i:nth-child(2) { top:12%; left:5%; background:#f48477; width:5px; height:5px; box-shadow:8px 0 #efc263,16px 0 #61be88 }
+.sc-window i:last-child { top:34%; left:4%; width:19%; height:11%; background:#8596a754 }
+.sc-themes input:checked+.sc-window { outline:2px solid var(--sc-info); outline-offset:2px }
+.sc-themes input:checked~span:last-child:before { content:"✓"; color:var(--sc-info); margin-right:4px }
+.sc-segments { display:flex; border-radius:9px; background:var(--soft); padding:3px }
+.sc-segments span { display:block; padding:5px 15px; font-size:var(--sc-note); border-radius:7px }
+.sc-segments input:checked+span { background:var(--panel); box-shadow:0 1px 4px #0002; font-weight:570 }
+.sc-example { padding:18px }
+.sc-example p { margin:5px 0 12px }
+.sc-example code,.settings-shell .advanced-editor textarea,.sc-drawer pre { display:block; padding:12px; background:var(--soft); color:var(--ink); border-radius:8px; font:var(--sc-code)/1.65 ui-monospace,Menlo,monospace }
+.settings-shell .advanced-editor textarea { min-height:42dvh }
+.settings-shell :is(.advanced-editor,.prompt-editor) textarea { resize:vertical }
+.sc-drawer .ant-drawer-body,.sc-modal .ant-modal-body { color:var(--ink); overflow-wrap:anywhere; padding-bottom:max(20px,env(safe-area-inset-bottom)) }
+.sc-drawer .ant-drawer-body .field-grid h3 { grid-column:1/-1; margin:14px 0 0 }
+.settings-shell .settings-content .provider-list-section { background:none; padding:0 }
+.settings-shell .field-control,.sc-drawer .field-control,.settings-shell .field-grid { min-width:0 }
+.settings-shell .settings-content .routing-editor { gap:10px }
+.settings-shell .sc-device-use .ant-card-body>label { display:block; margin-top:12px }
+.settings-shell .voice-services { display:grid; grid-template-columns:1fr; gap:10px }
+.settings-shell .voice-settings .voice-service { padding:0; border:none }
+.settings-shell .voice-settings .voice-overview>div { flex:1 }
+.settings-shell .voice-settings .voice-overview { gap:12px }
+.settings-shell .uc-pair dt small { display:block; overflow-wrap:anywhere }
+.archive-shell .archive-item { border:0; background:none; padding:14px 16px }
+.archive-shell .archive-item+.archive-item { border-top:1px solid var(--line) }
+.archive-shell .archive-title { height:auto; text-align:left; white-space:normal; min-width:0; overflow-wrap:anywhere }
+.sc-remove { color:var(--muted); font-size:13px; cursor:pointer }
+@media(max-width:1000px) {
+  .settings-shell .settings-content { padding-inline:18px }
+  .settings-shell .settings-content :is(.field-grid,.voice-fields,.provider-model-toolbar) { grid-template-columns:minmax(0,1fr) }
+  .settings-shell .settings-content :is(.editor-section-head,.route-card header,.provider-list-section header,.voice-setup-row,.device-connect) { flex-wrap:wrap }
+}
+@media(max-width:767px) {
+  .settings-shell .settings-content { padding-inline:13px; padding-bottom:max(16px,env(safe-area-inset-bottom)) }
+  .settings-shell .settings-content-header { margin-bottom:18px }
+  .settings-shell .settings-content-header h1 { font-size:21px }
+  .settings-shell .settings-content-header p { font-size:13px }
+  .settings-shell .settings-content :is(.editor-section,.skill-manager,.sc-body,.ant-card.settings-card>.ant-card-body),
+  .settings-shell :is(.sc-row,.sc-fold>summary,.sc-choice,.sc-panel>.toggle-control) { padding:12px; gap:9px }
+  .settings-shell .sc-plugin summary .sc-status { margin-right:66px }
+  .settings-shell .settings-nav .sc-group button,.settings-shell .sc-search.ant-input-affix-wrapper,
+  :is(.sc-drawer,.sc-modal,.archive-shell,.settings-shell) :is(.ant-btn,button:not(.ant-switch,.ant-select-clear,.ant-tabs-tab-remove),.ant-input:not(.ant-input-affix-wrapper input),.ant-select-single,.ant-input-number,.ant-tabs-tab) { min-height:44px }
+  .settings-shell .ant-switch:before { content:""; position:absolute; inset:-11px -3px }
+  .settings-shell .settings-content .sc-save { padding:8px; gap:5px; bottom:env(safe-area-inset-bottom); justify-content:space-between }
+  .settings-shell .sc-save>span { flex-basis:100% }
+  .settings-shell .settings-content .sc-save button { padding:0 9px }
+  .sc-drawer .ant-drawer-content-wrapper,.sc-drawer .ant-drawer-section { width:100vw!important; max-width:100vw }
+  .sc-drawer .ant-drawer-body { padding:14px }
+  .sc-themes { gap:10px; padding:12px; font-size:13px }
+  .sc-segments span { padding:11px 9px }
+  .sc-overview { padding:16px; gap:12px }
+  .settings-shell .sc-overview h2 { font-size:18px }
+  .settings-shell .settings-content :is(.sc-row,.skill-actions,.json-actions,.model-list-row header,.voice-actions,.voice-runtime-controls) { flex-wrap:wrap }
+  .settings-shell .model-picker,.sc-drawer .field-grid { grid-template-columns:minmax(0,1fr) }
+}
+@media(prefers-reduced-motion:reduce) {
+  :is(.settings-shell,.sc-drawer,.sc-modal) * { animation:none!important; transition:none!important; scroll-behavior:auto!important }
+}
+
+.settings-shell [data-setting=defaults] .pulse-select { width:min(54%,380px); min-width:0 }
+.settings-shell .sc-tools { display:flex; gap:8px; flex-wrap:wrap }
+.settings-shell .sc-mcp .config-entity>header>div { flex:1; min-width:0 }
+.settings-shell .sc-mcp .config-entity>header { flex-wrap:wrap; gap:8px }
+.settings-shell .sc-mcp .config-entity { padding:10px 0 }
+.settings-shell .sc-mcp .config-entity small { display:block }
+.settings-shell .settings-content .sc-panel .sc-fold+.sc-fold { border-top:1px solid var(--line) }
+.settings-shell .sc-plugin .sc-status { line-height:1.3 }
+@media(max-width:767px) {
+  .settings-shell [data-setting=defaults] .pulse-select { width:100% }
+  .settings-shell .sc-mcp .config-entity>header>div { flex-basis:100% }
+}
+
+.settings-shell .settings-content .advanced-editor textarea.ant-input { min-height:42dvh }
+.settings-shell .settings-content .route-rank { font-size:var(--sc-note) }
+.settings-shell .route-rank .settings-error { display:block; color:var(--danger-text) }
+.settings-shell .settings-content .route-row+.route-row { border-top:1px solid var(--line); padding-top:16px }
+@media(max-width:1050px) {
+  .settings-shell .settings-content .route-row.route-row-with-effort { grid-template-columns:minmax(0,1fr) 44px 44px; gap:8px }
+  .settings-shell .route-row .route-rank { grid-row:1; grid-column:1/-1 }
+  .settings-shell .route-row .model-picker { grid-row:2; grid-column:1/-1 }
+  .settings-shell .route-row .route-effort { grid-row:3; grid-column:1/-1 }
+  .settings-shell .route-row.route-row-with-effort .settings-danger { grid-row:4; grid-column:1; justify-self:start }
+  .settings-shell .route-row.route-row-with-effort .route-move-up { grid-row:4; grid-column:2 }
+  .settings-shell .route-row.route-row-with-effort .route-move-down { grid-row:4; grid-column:3 }
+  .settings-shell .route-row button { min-width:44px }
+}
+@media(max-width:480px) {
+  .settings-shell .settings-content .route-row .model-picker { grid-template-columns:minmax(0,1fr) }
+}

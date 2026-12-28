@@ -94,7 +94,8 @@ it.each([false, true])('accepts Host-observed fixture repair but rejects externa
     }
     const outcome = await run.outcome()
     expect(outcome, outcome.text).toMatchObject({ status: 'succeeded' })
-    expect((await run.taskOutcome())?.status === 'accepted', outcome.text).toBe(!external)
+    const task=await run.taskOutcome()
+    expect(task?.status === 'accepted', JSON.stringify({status:task?.status,review:task?.reviewStatus,criteria:task?.criteria})).toBe(!external)
     // External changes trigger bounded verification recovery; the three actual
     // mutations/check commands must still execute just once.
     expect(turns).toBeGreaterThanOrEqual(3); expect(turns).toBeLessThanOrEqual(20)

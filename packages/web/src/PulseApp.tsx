@@ -1,3 +1,4 @@
+import {useVoicePanel} from './VoicePanel.js'
 import { QualityReviewSelect } from './QualityReviewSelect.js'
 import { ChatInteractionContent, ChatWorkPrompt } from './ChatInteraction.js'
 import { PendingWorkSummary, interactionElementId, interactionKey } from './PendingWorkSummary.js'
@@ -492,7 +493,7 @@ export function PulseApp({ transport: baseTransport = browserTransport }: { tran
         const current = locationRef.current
         const params = new URLSearchParams(current.search); params.delete('code')
         go(current.pathname + (params.size ? `?${params}` : ''), true, current.state)
-      } else if (localHost) await apiJson(transport, '/api/session/local', jsonRequest('POST'))
+      } else if (localHost && window.location.protocol !== 'https:') await apiJson(transport, '/api/session/local', jsonRequest('POST'))
       const session = await apiJson<{ queueScope?: string; connected?: boolean; localAdmin?: boolean; canUseTerminal?: boolean; canBrowseHostPaths?: boolean; canRegisterProject?: boolean }>(transport, '/api/session')
       setQueueScope(session.queueScope ?? window.location.origin)
       setServiceConnected(session.connected !== false)
@@ -1523,9 +1524,10 @@ export function PulseApp({ transport: baseTransport = browserTransport }: { tran
     messageHandlers.current.patchQuery({ workspace: 'preview', diff: relative, staged: undefined, artifact: undefined, artifactRun: undefined, file: undefined, automation: undefined, previewHidden: undefined })
   }, [selected?.cwd, artifactIndex.artifacts])
 
+  const voicePanel=useVoicePanel(transport,paired && sessionCapabilities.localAdmin && (!mobileLayout || Boolean(window.pulseDesktop)) && !archiveOpen,id=>go(workUrl(id)))
   if (isPairPage) return <main role="status">正在打开设备管理…</main>
   if (!paired && (settingsOpen || archiveOpen)) return <main className="empty">{loading ? <p role="status">正在验证设备…</p> : <div role="alert"><p>{loadError}</p><PulseButton onClick={() => void bootstrap()}>重试</PulseButton></div>}</main>
-  if (settingsOpen) return <Suspense fallback={pageLoading}><SettingsPage transport={transport} canEditConfig={sessionCapabilities.localAdmin} category={route.category} onCategoryChange={category => { if (category) go(`/settings/${category}`, false, location.state); else backToSettings() }} onDirtyChange={setSettingsDirty} onClose={() => backToSource()} onOpenArchive={() => openPage('/archive')} /></Suspense>
+  if (settingsOpen) return <>{voicePanel}<Suspense fallback={pageLoading}><SettingsPage refreshFrontend={refreshFrontend} openWork={openWorkNotice} transport={transport} canEditConfig={sessionCapabilities.localAdmin} category={route.category} onCategoryChange={category => { if (category) go(`/settings/${category}`, false, location.state); else backToSettings() }} onDirtyChange={setSettingsDirty} onClose={() => backToSource()} onOpenArchive={() => openPage('/archive')} /></Suspense></>
   if (archiveOpen) return <Suspense fallback={pageLoading}><ArchivePage transport={transport} onBack={() => backToSource()} onChanged={() => { void apiJson<ConversationList>(transport, '/api/conversations').then(setConversations); void refreshProjects() }} onOpen={conversation => { void openConversation(conversation) }} /></Suspense>
 
   if (route.page === 'missing') return <main className="empty"><h1>页面不存在</h1><PulseButton onClick={() => go('/chat', true)}>返回聊天</PulseButton></main>
@@ -1579,7 +1581,7 @@ export function PulseApp({ transport: baseTransport = browserTransport }: { tran
       if (message.role === 'assistant' && !message.replyToId && runId && runId !== liveTraceId && !shown.has(runId)) {
         shown.add(runId)
         const live = traces[runId]
-        if (live) out.push(<RunTraceView key={`trace:${runId}`} trace={live} running={running && activeRunId === runId} onDiffClick={openBubbleDiff} compact />)
+        if (live) out.push(<RunTraceView key={`trace:${runId}`} runId={runId} transport={transport} trace={live} running={running && activeRunId === runId} onDiffClick={openBubbleDiff} compact />)
         else if (persistedTraceFallback) out.push(<PersistedRunTrace key={`trace:${runId}`} runId={runId} transport={transport} onDiffClick={openBubbleDiff} />)
         const card = recoveryCard(runId); if (card) out.push(card)
       }
@@ -1588,7 +1590,7 @@ export function PulseApp({ transport: baseTransport = browserTransport }: { tran
       return out
     })
     for (const [runId, live] of Object.entries(traces)) if (runId !== liveTraceId && !shown.has(runId)) {
-      items.push(<RunTraceView key={`trace:${runId}`} trace={live} running={running && activeRunId === runId} onDiffClick={openBubbleDiff} compact />)
+      items.push(<RunTraceView key={`trace:${runId}`} runId={runId} transport={transport} trace={live} running={running && activeRunId === runId} onDiffClick={openBubbleDiff} compact />)
       const card = recoveryCard(runId); if (card) items.push(card)
       if (!deliveriesShown.has(runId)) { const card = deliveries(runId); if (card) items.push(card) }
     }
@@ -1600,11 +1602,12 @@ export function PulseApp({ transport: baseTransport = browserTransport }: { tran
       for (const runId of runIds) if (!deliveriesShown.has(runId)) { const card = deliveries(runId); if (card) items.push(card) }
       if (artifactIndex.error) items.push(<p key="artifact-error" role="alert">{artifactIndex.error}</p>)
     }
-    if (liveTraceId && traces[liveTraceId]) items.push(<RunTraceView key={`trace:${liveTraceId}`} trace={traces[liveTraceId]} running onDiffClick={openBubbleDiff} compact />)
+    if (liveTraceId && traces[liveTraceId]) items.push(<RunTraceView key={`trace:${liveTraceId}`} runId={liveTraceId} transport={transport} trace={traces[liveTraceId]} running onDiffClick={openBubbleDiff} compact />)
     if (surfaceMode === 'work' && selected) items.push(<BudgetContinuationPrompt key={`budget:${selected.id}`} transport={transport} conversationId={selected.id} revision={`${activeRunId ?? ''}:${messages.length}`} running={running || loading || workReadOnly} onContinued={runId => { if (selectedIdRef.current === selected.id) void openConversation({ ...selected, activeRunId: runId }) }} />)
     return items
   }
   return <main style={surfaceMode === 'work' ? historyLayout.style : { ...historyLayout.style, '--history-width': '0px' } as import('react').CSSProperties} data-history-dragging={historyLayout.dragging || undefined} className={`shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${workbenchOpen ? 'workbench-open' : ''}`}>
+    {voicePanel}
     {surfaceMode === 'work' && !drawerOpen && <div className="desktop-history">{history}<div className="history-resizer" {...historyLayout.separator}/></div>}
     <Modal open={Boolean(editingId)} title="重命名对话" className="conversation-rename-modal" okText="保存" cancelText="取消" confirmLoading={renameSaving} okButtonProps={{ disabled: !editingTitle.trim() }} onOk={() => void renameConversation()} onCancel={() => { if (!renameSaving) setEditingId(undefined) }} destroyOnHidden>
       <PulseInput autoFocus aria-label="对话标题" maxLength={80} value={editingTitle} disabled={renameSaving} onChange={event => setEditingTitle(event.target.value)} onPressEnter={() => void renameConversation()}/>
@@ -1652,7 +1655,7 @@ export function PulseApp({ transport: baseTransport = browserTransport }: { tran
           updateDraft(key, current => ({ ...current, qualityReviewEnabled: payload.qualityReviewEnabled, markdown: [payload.text, current.markdown].filter(Boolean).join('\n\n'), document: !current.markdown.trim() ? payload.richContent?.document : payload.richContent?.document && current.document ? { type: 'doc', content: [...(payload.richContent.document.content ?? []), ...(current.document.content ?? [])] } : undefined, attachments: [...(payload.attachments ?? []).map(item => ({ ...item, data: item.data ?? '', previewUrl: item.url })), ...current.attachments.filter(item => !payload.attachments?.some(other => other.id === item.id))], revision: current.revision + 1 }))
           requestAnimationFrame(() => document.querySelector<HTMLElement>('#composer .tiptap')?.focus())
         }} />}
-        <RichComposer key={selectedId ?? 'new'} id="composer" draft={drafts[selectedId ?? 'new'] ?? emptyComposerDraft()} onChange={update => updateDraft(selectedId ?? 'new', update)} placeholder={paired ? '给 Pulse 发送消息…' : '请先授权此设备'} disabled={!paired || !serviceConnected || loading || Boolean(loadError) || workReadOnly} submitting={submitting} running={running} stopping={stopping} surfaceMode={surfaceMode} projectId={selected?.projectId ?? selectedProjectId} transport={transport} followupBehavior={surfaceMode === 'chat' ? 'immediate' : messageQueue.behavior} onSend={async (payload, behavior) => await send(payload, behavior) === true} onStop={() => void stopRun()} toolbarExtra={surfaceMode === 'work' ? <>{composerApproval}<QualityReviewSelect value={drafts[selectedId ?? 'new']?.qualityReviewEnabled} disabled={running || submitting || loading || workReadOnly} onChange={value => updateDraft(selectedId ?? 'new', current => ({ ...current, qualityReviewEnabled: value, revision: current.revision + 1 }))} /></> : undefined} />
+        <RichComposer canCall={sessionCapabilities.localAdmin && (!mobileLayout || Boolean(window.pulseDesktop))} key={selectedId ?? 'new'} id="composer" draft={drafts[selectedId ?? 'new'] ?? emptyComposerDraft()} onChange={update => updateDraft(selectedId ?? 'new', update)} placeholder={paired ? '给 Pulse 发送消息…' : '请先授权此设备'} disabled={!paired || !serviceConnected || loading || Boolean(loadError) || workReadOnly} submitting={submitting} running={running} stopping={stopping} surfaceMode={surfaceMode} projectId={selected?.projectId ?? selectedProjectId} transport={transport} followupBehavior={surfaceMode === 'chat' ? 'immediate' : messageQueue.behavior} onSend={async (payload, behavior) => await send(payload, behavior) === true} onStop={() => void stopRun()} toolbarExtra={surfaceMode === 'work' ? <>{composerApproval}<QualityReviewSelect value={drafts[selectedId ?? 'new']?.qualityReviewEnabled} disabled={running || submitting || loading || workReadOnly} onChange={value => updateDraft(selectedId ?? 'new', current => ({ ...current, qualityReviewEnabled: value, revision: current.revision + 1 }))} /></> : undefined} />
         <div className={`composer-meta ${route.newWork ? 'new-chat-tools' : ''}`}>
           {route.newWork ? <div className="new-conversation-project"><Icon name="folder"/><Select variant="borderless" aria-label="新对话所属项目" value={selectedProjectId ?? '__ungrouped__'} onChange={value => { const projectId = value === '__ungrouped__' ? undefined : value; patchQuery({ project: projectId }); setSelectedProjectId(projectId); if (projectId) window.localStorage.setItem('pulse-web-project', projectId); else window.localStorage.removeItem('pulse-web-project') }} options={[{ value: '__ungrouped__', label: '不归属项目' }, ...projects.map(project => ({ value: project.id, label: project.name }))]} popupMatchSelectWidth={false} /></div> : !activeInteraction && <div className="composer-hint">Pulse 可能会出错，请核对重要信息。</div>}
         </div>

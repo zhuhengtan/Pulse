@@ -4,6 +4,7 @@ import { officeWriteToolNames } from './office-evidence.js'
 import { environmentBlock, checkTarget, checkMethod } from './stage-checks.js'
 
 export interface ProgressCycle {
+  inspected?: { count: number; digest: string }
   seen: string[]
   processed: string[]
   noProgress: number
@@ -38,7 +39,7 @@ function stableObservation(value: unknown): unknown {
   return value
 }
 
-export function progressFacts(ctx: Pick<StepContext<JsonValue>, 'results'>, refs: string[]): string[] {
+export function progressFacts(ctx: Pick<StepContext<JsonValue>, 'results'>, refs: string[], universe = refs): string[] {
   return refs.flatMap(ref => {
     const meta = ctx.results.meta(ref), body = record(ctx.results.read(ref) ?? ctx.results.summary(ref))
     if (meta?.effectKind !== 'tool' || meta.outcomeStatus !== 'succeeded') return []
@@ -54,16 +55,17 @@ export function progressFacts(ctx: Pick<StepContext<JsonValue>, 'results'>, refs
     }
     if (tool === 'shell.exec' || tool === 'shell.poll') {
       if (body.code !== 0 || body.timedOut || body.aborted) return []
-      const invocation = shellInvocation(ctx, ref, refs)
+      const invocation = shellInvocation(ctx, ref, universe)
       if (!invocation.command) return []
       const method = checkMethod(invocation), target = checkTarget(invocation)
       const receipt = record(body.checkReceipt)
       if (Object.keys(receipt).length) return [contentHash({ method, target, files: receipt.files, checks: receipt.checks, stdout: normalizeOutput(String(body.stdout ?? body.output ?? '')) })]
       return [contentHash({ method, target, output: normalizeOutput(String(body.stdout ?? body.output ?? '')) })]
     }
-    if (/^fs\.(search|glob)$/.test(tool)) {
-      const { query: _query, pattern: _pattern, ...facts } = body
-      return [contentHash({ tool, path: body.path ?? args.path ?? '.', facts })]
+    if (tool === 'shell.start') return []
+    if (/^fs\.(search|glob|list)$|^project\./.test(tool)) {
+      const { query: _query, pattern: _pattern, nextCursor: _cursor, ...facts } = body
+      return [contentHash({ tool, path: body.path ?? args.path ?? '.', facts: stableObservation(facts) })]
     }
     if (/^(web|browser|computer)\./.test(tool)) return [contentHash({ tool, args, body })]
     // Other settled native observations (directory listings, office/document reads, git, LSP...) are new

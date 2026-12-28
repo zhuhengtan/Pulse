@@ -1,3 +1,7 @@
+import { taskUsage } from '../task-usage.js'
+import { VoiceBridge, VoiceWorkEvents, validateDictation } from '../voice/bridge.js'
+import { createServer as createSecureServer } from 'node:https'
+import { TLSSocket } from 'node:tls'
 import { SceneSandbox } from '../device-use/scene-sandbox.js'
 import { TerminalDiagnostics } from '../device-use/terminal-diagnostics.js'
 import { VoiceService } from '../voice/service.js'
@@ -235,6 +239,21 @@ export class H5Server {
   )
   private readonly sceneSandbox = new SceneSandbox()
   private readonly terminalDiagnostics = new TerminalDiagnostics()
+  private secureServer?: ReturnType<typeof createSecureServer>
+  private voiceBridge=new VoiceBridge()
+  private voiceEvents=new VoiceWorkEvents()
+  private dictations=new Map<string,AbortController>()
+  private async sharedVoiceKey(id:string,base:string){
+    if(!this.configuration)throw Error('VOICE_PROVIDER_INVALID')
+    const profiles=normalizeModelConfig(this.parseConfig(await this.configText())).providers as Record<string,import('../model-config.js').ProviderDefinition>|undefined
+    const provider=profiles && Object.hasOwn(profiles,id)?profiles[id]:undefined
+    const endpoint=provider?.baseURL??(provider?.provider==='openai'?'https://api.openai.com/v1':'')
+    if(!provider?.credentialRef || !['openai','openai-compatible'].includes(provider.provider) ||
+       endpoint.replace(/\/$/,'')!==base.replace(/\/$/,''))throw Error('VOICE_PROVIDER_INVALID')
+    const key=await new ProviderCredentialStore(this.configuration.path).get(provider.credentialRef)
+    if(!key)throw Error('VOICE_PROVIDER_INVALID')
+    return key
+  }
   private voiceService: VoiceService | undefined
   private readonly serverInstanceId = randomUUID()
   private readonly runSnapshots = new Map<string, WebRunSnapshot>()
@@ -272,12 +291,21 @@ export class H5Server {
     if (options.configuration) { this.host.setBuiltinPluginConfigPath(resolve(options.configuration.path)); this.host.setExecPolicyConfigPath(resolve(options.configuration.path)) }
     this.workWorker = options.workWorker
     this.host.setAssistantWorkTools({
-      start: (projectId, task) => this.startWorkFromAssistant(projectId, task),
+      start: (projectId, task, run,intent) => this.startWorkFromAssistant(projectId, task,run,intent),
       list: projectId => this.listWorkSessions(projectId),
-      status: conversationId => this.workStatus(conversationId),
-      send: (conversationId, text) => asChatWorkAgent(this.host.conversationData, conversationId, () => this.sendToWork(conversationId, text)),
-      stop: conversationId => asChatWorkAgent(this.host.conversationData, conversationId, () => this.stopWork(conversationId)),
-      resume: conversationId => asChatWorkAgent(this.host.conversationData, conversationId, () => this.resumeWork(conversationId)),
+      status: (conversationId,run) => this.workStatus(conversationId,run),
+      send: (conversationId, text,run) => asChatWorkAgent(this.host.conversationData, conversationId, async () => {
+        await this.sendToWork(conversationId, text)
+        await this.followVoiceWork(run,conversationId)
+      }),
+      stop: (conversationId,run,expectedRunId) => {
+        if(run && this.assistantInbox.list().some(item=>item.runId===run && item.inputMode==='voice'))throw Error('VOICE_CANCEL_CONFIRM_IN_WORK')
+        return asChatWorkAgent(this.host.conversationData, conversationId, () => this.stopWork(conversationId,expectedRunId))
+      },
+      resume: (conversationId,run) => asChatWorkAgent(this.host.conversationData, conversationId, async () => {
+        await this.resumeWork(conversationId)
+        await this.followVoiceWork(run,conversationId)
+      }),
       answer: (conversationId, groupId, answers, expectedRevision) => asChatWorkAgent(this.host.conversationData, conversationId, async () => { const work = await this.host.getConversation(conversationId); const handle = work.summary.activeRunId ? this.activeRuns.get(work.summary.activeRunId) : undefined; const group = (await handle?.pendingInteractions())?.find(item => item.groupId === groupId); if (!handle || !group || group.kind !== 'ask' || group.items.some(item => !agentAnswerableQuestion(item.input))) throw new Error('WORK_QUESTION_REQUIRED'); await handle.replyBatch(groupId, answers); for (const callback of this.assistantInbox.callbacks().filter(item => item.runId === handle.id && item.interaction?.groupId === groupId)) await this.assistantInbox.updateCallback(callback.id, { answered: true }); await this.pushInteractionSnapshot(handle.id, (this.runSnapshots.get(handle.id)?.seq ?? 0) + 1) }, expectedRevision),
     })
   }
@@ -396,7 +424,7 @@ export class H5Server {
       if (await access(resolve(candidate, 'index.html')).then(() => true, () => false)) { this.webDistDirectory = candidate; break }
     }
     if (this.webDistDirectory) this.updates.options.frontendDirectory = this.webDistDirectory
-    const server = createServer((req, res) => {
+    const serve=(req:IncomingMessage,res:ServerResponse)=>{
       this.handleRequest(req, res).catch((err) => {
         const message = err instanceof Error ? err.message : String(err)
         if (message !== 'INVALID_JSON' && message !== 'PAYLOAD_TOO_LARGE') {
@@ -410,7 +438,19 @@ export class H5Server {
           res.destroy(err instanceof Error ? err : undefined)
         }
       })
-    })
+    }
+    const server=createServer(serve)
+    // Optional second entry point. Never infer TLS or local-admin status from proxy headers.
+    const {PULSE_H5_TLS_PORT:tlsPort,PULSE_H5_TLS_CERT:cert,PULSE_H5_TLS_KEY:key}=process.env
+    if(tlsPort && !this.isolatedRuntime){
+      if(!cert||!key||!Number.isInteger(+tlsPort)||+tlsPort<1||+tlsPort>65535)throw Error('H5_TLS_CONFIG_INVALID')
+      const secure=this.secureServer=createSecureServer({cert:await readFile(cert),key:await readFile(key)},serve)
+      secure.on('upgrade',(req,socket,head)=>{
+        if(!this.maintenance && req.url?.startsWith('/api/chat/socket'))void this.handleChatUpgrade(req,socket,head)
+        else socket.destroy()
+      })
+      await new Promise<void>((ok,fail)=>{secure.once('error',fail);secure.listen(+tlsPort,this.hostAddress,()=>ok())})
+    }
     server.on('upgrade', (req, socket, head) => {
       if (this.maintenance || this.isolatedRuntime) { socket.end('HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nConnection: close\r\n\r\n'); return }
       if ((req.url ?? '').startsWith('/api/chat/socket')) void this.handleChatUpgrade(req, socket, head)
@@ -452,7 +492,7 @@ export class H5Server {
     }
     if (!this.isolatedRuntime) this.updates.start(() => this.tryApplyUpdate())
     return { port: this.effectivePort, lanIp, pairUrl }
-    } catch (error) { await this.releaseService(); throw error }
+    } catch (error) { this.secureServer?.close();await this.releaseService(); throw error }
   }
 
   async stop(): Promise<void> {
@@ -500,6 +540,8 @@ export class H5Server {
     this.terminals.clear()
     for (const client of this.nativeBrowserSockets.clients) client.close(1001, 'Pulse server stopped')
     for (const client of this.automationSockets.clients) client.close(1001, 'Pulse server stopped')
+    for(const abort of this.dictations.values())abort.abort()
+    if(this.secureServer){this.secureServer.closeAllConnections();await new Promise<void>(ok=>this.secureServer!.close(()=>ok()));delete this.secureServer}
     if (this.server) {
       await new Promise<void>((resolve) => this.server?.close(() => resolve()))
       this.server = undefined
@@ -534,7 +576,7 @@ export class H5Server {
     // case too; absence from the parent lookup is not evidence of completion.
     await Promise.allSettled([...this.pendingWorkStarts].filter(([, id]) => !conversationId || id === conversationId).map(([promise]) => promise))
   }
-  private async startConversationRun(conversationId: string, text: string, options?: { qualityReviewEnabled?: boolean; requestId?: string; attachments?: WebAttachment[]; skills?: string[]; richContent?: RichContent; mentionedFiles?: string[]; budgetRenewal?: import('../model-budget.js').BudgetRenewalAuthorization }, mode: 'message' | 'execute' = 'message'): Promise<RunHandle> {
+  private async startConversationRun(conversationId: string, text: string, options?: { workIntent?: NonNullable<UserMessageInput['workIntent']>; qualityReviewEnabled?: boolean; requestId?: string; attachments?: WebAttachment[]; skills?: string[]; richContent?: RichContent; mentionedFiles?: string[]; budgetRenewal?: import('../model-budget.js').BudgetRenewalAuthorization }, mode: 'message' | 'execute' = 'message'): Promise<RunHandle> {
     await checkWorkControl(this.host.conversationData, conversationId, 'send')
     await this.host.listSkills()
     const key = options?.requestId ? `${conversationId}:${options.requestId}` : undefined
@@ -556,6 +598,7 @@ export class H5Server {
           : this.host.launchAdmittedTask(conversationId, admitted, permit)
       })
       if (this.stopping) { await handle.shutdown?.(); throw Object.assign(new Error('HOST_TASK_ADMISSION_CLOSED'), { admissionNotStarted: true }) }
+      this.voiceEvents.change(conversationId,handle.id,'accepted')
       this.attachRun(handle)
       return handle
     }
@@ -607,6 +650,7 @@ export class H5Server {
           })
           if (this.stopping) { await this.assistantInbox.update(message.runId, 'interrupted', 'Server stopped before launch'); return }
           const handle = await this.host.sendMessage(conversationId, {
+            ...(message.inputMode ? {inputMode:message.inputMode}:{}),
             text: message.text,
             assistantChat: true,
             chatPreReply: message.chatPreReply !== false,
@@ -619,7 +663,7 @@ export class H5Server {
           })
           this.attachRun(handle, false)
           for (const pending of this.assistantInbox.pendingInputs(handle.id)) {
-            try { await handle.submitHumanInput(pending.text, undefined, { requestId: pending.messageId, ...(pending.attachments ? { attachments: pending.attachments } : {}), ...(pending.skills ? { skills: pending.skills } : {}), ...(pending.richContent ? { richContent: pending.richContent } : {}), ...(pending.mentionedFiles ? { mentionedFiles: pending.mentionedFiles } : {}), ...(pending.assistantContext ? { assistantContext: pending.assistantContext } : {}) }); await this.assistantInbox.inputDelivered(pending.messageId) }
+            try { await handle.submitHumanInput(pending.text, undefined, { requestId: pending.messageId, ...(pending.inputMode ? {inputMode:pending.inputMode}:{}), ...(pending.attachments ? { attachments: pending.attachments } : {}), ...(pending.skills ? { skills: pending.skills } : {}), ...(pending.richContent ? { richContent: pending.richContent } : {}), ...(pending.mentionedFiles ? { mentionedFiles: pending.mentionedFiles } : {}), ...(pending.assistantContext ? { assistantContext: pending.assistantContext } : {}) }); await this.assistantInbox.inputDelivered(pending.messageId) }
             catch { await this.assistantInbox.inputDelivered(pending.messageId, true) }
           }
           if (this.stopping) await (this.updateSuspendedRuns.has(handle.id) ? handle.shutdown?.({ preserveRuns: true }) ?? Promise.resolve() : handle.shutdown ? handle.shutdown() : withWorkActor({ kind: 'system' }, () => handle.cancel('SERVER_STOPPED')))
@@ -649,6 +693,7 @@ export class H5Server {
     if (!work.summary.control || !this.assistantInbox.workLink(input.conversationId)) return
     const group = input.interaction && ['approval', 'question'].includes(input.kind) ? (await this.activeRuns.get(input.runId)?.pendingInteractions())?.find(item => item.groupId === input.interaction!.groupId) : undefined
     await this.assistantInbox.addCallback(workCallback({ ...input, ...(group ? { fingerprint: interactionFingerprint(group) } : {}), controlRevision: work.summary.control.revision }))
+    this.voiceEvents.change(input.conversationId,input.runId,input.kind)
     queueMicrotask(() => { void this.pumpAssistantInbox().catch(() => undefined) })
   }
 
@@ -726,14 +771,34 @@ export class H5Server {
     }
   }
 
-  private async startWorkFromAssistant(projectId: string, task: string): Promise<{ conversationId: string; projectId: string; title: string }> {
+  private voiceOrigin(run?:string) {
+    if(!run)return
+    const receipts=this.assistantInbox.list().filter(item=>item.runId===run)
+    const latest=receipts.at(-1)
+    return latest?.inputMode==='voice' ? latest.messageId : undefined
+  }
+
+  private async followVoiceWork(run:string|undefined,id:string) {
+    const requestId=this.voiceOrigin(run)
+    if(!requestId)return
+    // A committed send/resume must not be rejected or replayed if observation fails.
+    const conversation=await this.host.getConversation(id).catch(()=>undefined)
+    if(!conversation)return
+    const {title,projectId,activeRunId}=conversation.summary
+    if(activeRunId && this.activeRuns.has(activeRunId))
+      this.voiceEvents.follow(requestId,id,projectId??'',title,activeRunId)
+  }
+
+  private async startWorkFromAssistant(projectId: string, task: string,assistantRunId?:string,workIntent?:UserMessageInput['workIntent']): Promise<{ conversationId: string; projectId: string; title: string }> {
     const project = await this.projects.get(projectId)
     if (!project || !project.available) throw new Error('PROJECT_NOT_AVAILABLE')
     const title = task.trim().replace(/\s+/g, ' ').slice(0, 80) || 'Pulse 工作会话'
     const conversation = await this.host.createConversation({ title, cwd: project.cwd, projectId: project.id, origin: 'assistant' })
     await this.assistantInbox.linkWork(conversation.id, project.id, title)
     await this.host.conversationData.call('initializeWorkControl', conversation.id, this.assistantInbox.conversationId)
-    queueMicrotask(() => { void asChatWorkAgent(this.host.conversationData, conversation.id, () => this.startConversationRun(conversation.id, task, undefined, 'execute')).catch(async error => {
+    const origin=this.voiceOrigin(assistantRunId)
+    if(origin)this.voiceEvents.associate(origin,conversation.id,project.id,title)
+    queueMicrotask(() => { void asChatWorkAgent(this.host.conversationData, conversation.id, () => this.startConversationRun(conversation.id, task, workIntent?{workIntent}:undefined, 'execute')).catch(async error => {
       const detail = error instanceof Error ? error.message : 'WORK_START_FAILED'
       process.stderr.write(`[pulse] work start failed: ${detail.slice(0, 180)}\n`)
       await this.queueWorkCallback({ conversationId: conversation.id, runId: `start-${conversation.id}`, projectId: project.id, title, kind: 'failed', summary: `无法启动工作会话：${detail.slice(0, 160)}` }).catch(() => undefined)
@@ -744,18 +809,20 @@ export class H5Server {
   private async listWorkSessions(projectId?: string): Promise<unknown> {
     const assistantId = this.assistantInbox.conversationId
     const conversations = await this.host.listConversations()
-    const sessions = conversations.filter(item => item.id !== assistantId && !item.archivedAt && (!projectId || item.projectId === projectId)).slice(0, 40).map(item => ({ conversationId: item.id, title: item.title, projectId: item.projectId, active: Boolean(item.activeRunId), updatedAt: item.updatedAt }))
+    const sessions = conversations.filter(item => item.id !== assistantId && !item.archivedAt && (!projectId || item.projectId === projectId)).slice(0, 40).map(item => ({ conversationId: item.id, title: item.title, projectId: item.projectId, active: Boolean(item.activeRunId), ...(item.activeRunId ? {activeRunId:item.activeRunId} : {}), updatedAt: item.updatedAt }))
     if (projectId) return sessions
     const projects = (await this.projects.list()).map(item => ({ id: item.id, name: item.name, cwd: item.cwd, available: item.available }))
     return { projects, sessions }
   }
 
-  private async workStatus(conversationId: string): Promise<unknown> {
+  private async workStatus(conversationId: string, run?:string): Promise<unknown> {
     if (conversationId === this.assistantInbox.conversationId) throw new Error('WORK_SESSION_REQUIRED')
     const conversation = await this.host.getConversation(conversationId)
     const handle = conversation.summary.activeRunId ? this.activeRuns.get(conversation.summary.activeRunId) : undefined
     const messages = await this.host.getConversationMessages(conversationId)
-    return { conversationId, control: conversation.summary.control, title: conversation.summary.title, projectId: conversation.summary.projectId, state: handle ? 'running' : conversation.summary.activeRunId ? 'interrupted' : 'idle', pending: handle ? await handle.pendingInteractions() : [], latestMessage: messages.at(-1)?.text.slice(0, 2_000) }
+    const requestId=this.voiceOrigin(run)
+    if(requestId && handle)this.voiceEvents.follow(requestId,conversationId,conversation.summary.projectId??'',conversation.summary.title,handle.id)
+    return { conversationId, ...(handle ? {activeRunId:handle.id} : {}), control: conversation.summary.control, title: conversation.summary.title, projectId: conversation.summary.projectId, state: handle ? 'running' : conversation.summary.activeRunId ? 'interrupted' : 'idle', pending: handle ? await handle.pendingInteractions() : [], latestMessage: messages.at(-1)?.text.slice(0, 2_000) }
   }
 
   private async sendToWork(conversationId: string, text: string): Promise<void> {
@@ -766,10 +833,11 @@ export class H5Server {
     await this.startConversationRun(conversationId, text)
   }
 
-  private async stopWork(conversationId: string): Promise<void> {
+  private async stopWork(conversationId: string, expectedRunId?:string): Promise<void> {
     const conversation = await this.host.getConversation(conversationId)
     const active = conversation.summary.activeRunId ? this.activeRuns.get(conversation.summary.activeRunId) : undefined
     if (!active) throw new Error('RUN_NOT_ACTIVE')
+    if (!expectedRunId || expectedRunId !== active.id) throw new Error('WORK_RUN_CHANGED')
     await active.cancel('USER_REQUESTED')
   }
 
@@ -864,11 +932,15 @@ export class H5Server {
     const reject = () => socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
     try {
       const host = req.headers.host, origin = req.headers.origin
-      if (typeof host !== 'string' || !isAllowedH5Host(host) || typeof origin !== 'string' || new URL(origin).origin !== `http://${host}` || new URL(req.url!, `http://${host}`).pathname !== '/api/chat/socket') { reject(); return }
+      if (typeof host !== 'string' || !isAllowedH5Host(host) || typeof origin !== 'string' || new URL(origin).origin !== (req.socket instanceof TLSSocket?'https://':'http://')+host || new URL(req.url!, `http://${host}`).pathname !== '/api/chat/socket') { reject(); return }
       const token = this.parseCookies(req).pulse_device
-      if (!await this.auth.authenticateToken(token)) { reject(); return }
+      const peer=await this.auth.authenticateToken(token)
+      if (!peer) { reject(); return }
+      const desktop=!(req.socket instanceof TLSSocket) && isLoopbackIp(req.socket.remoteAddress) &&
+        peer.scope==='local' && peer.clientType==='electron' && req.headers['x-pulse-voice-host']==='1'
       if (this.maintenance) { reject(); return }
       this.chatSockets.handleUpgrade(req, socket, head, client => {
+        if(desktop)this.voiceBridge.attach(client,peer.id)
         const subscriptions = new Map<string, number>(); this.chatSubscriptions.set(client, subscriptions)
         let inFlight = 0
         client.on('error', () => {})
@@ -876,6 +948,9 @@ export class H5Server {
         client.on('message', raw => { void (async () => {
           if (!await this.auth.authenticateToken(token)) { client.close(1008, 'Authorization revoked'); return }
           const frame = JSON.parse(raw.toString()) as { id?: string; type?: string; path?: string; method?: string; body?: unknown; runId?: string; after?: number }
+          if(desktop && frame.type==='voice-result' && typeof frame.id==='string'){
+            this.voiceBridge.result(client,frame.id,frame.body);return
+          }
           if (frame.type === 'ping') { this.sendChat(client, { type: 'pong' }); return }
           if (frame.type === 'unsubscribe' && frame.runId) { subscriptions.delete(frame.runId); return }
           if (frame.type === 'subscribe' && frame.runId) {
@@ -988,7 +1063,7 @@ export class H5Server {
           try {
             const device = await allowed()
             if (!device) { client.close(1008, 'Permission revoked'); return }
-            const localAdmin = device.scope === 'local' && isLoopbackIp(req.socket.remoteAddress)
+            const localAdmin = device.scope === 'local' && isLoopbackIp(req.socket.remoteAddress) && !(req.socket instanceof TLSSocket)
             const data = this.host.automation.list().filter(item => localAdmin && (item.kind !== 'browser' || device.clientType === 'electron')), serialized = JSON.stringify(data)
             if (serialized !== previous) { previous = serialized; client.send(JSON.stringify({ type: 'automation', seq: ++sequence, sessions: data })) }
           } finally { pending = false }
@@ -1036,6 +1111,7 @@ export class H5Server {
       const [k, ...v] = part.trim().split('=')
       if (k) out[k] = decodeURIComponent(v.join('='))
     }
+    if(req.socket instanceof TLSSocket)out.pulse_device=out['__Host-pulse_device']??''
     return out
   }
 
@@ -1260,7 +1336,8 @@ export class H5Server {
     const pathname = url.pathname
     const method = req.method ?? 'GET'
     const remoteIp = req.socket.remoteAddress
-    const loopback = isLoopbackIp(remoteIp)
+    const secure=req.socket instanceof TLSSocket
+    const loopback = !secure && isLoopbackIp(remoteIp)
 
     const hostHeader = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host
     if (!isAllowedH5Host(hostHeader)) {
@@ -1351,7 +1428,7 @@ export class H5Server {
       }
       res.writeHead(200, {
         'Content-Type': 'application/json',
-        'Set-Cookie': `pulse_device=${paired.token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000`,
+        'Set-Cookie': `${secure?'__Host-pulse_device':'pulse_device'}=${paired.token}${secure?'; Secure':''}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000`,
       })
       res.end(JSON.stringify({ ok: true, deviceId: paired.device.id }))
       return
@@ -1366,6 +1443,7 @@ export class H5Server {
       }
       const lanIp = this.getLanIp()
       const pair = this.createPairingCode()
+      if(this.secureServer?.listening)pair.pairUrl='https://'+lanIp+':'+process.env.PULSE_H5_TLS_PORT+'/?code='+pair.code
       const qrSvg = await QRCode.toString(pair.pairUrl, { type: 'svg', margin: 1 })
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ ok: true, lanIp, port: this.effectivePort, code: pair.code, pairUrl: pair.pairUrl, qrSvg, expiresAt: pair.expiresAt }))
@@ -1396,7 +1474,7 @@ export class H5Server {
     const requireSameOrigin = (): boolean => {
       let origin: string | undefined
       try { origin = typeof req.headers.origin === 'string' ? new URL(req.headers.origin).origin : undefined } catch { origin = undefined }
-      return Boolean(origin && origin === `http://${hostHeader}`)
+      return Boolean(origin && origin === (secure?'https://':'http://')+hostHeader)
     }
 
     if (['POST', 'PATCH', 'DELETE'].includes(method)) {
@@ -1434,7 +1512,7 @@ export class H5Server {
       try {
         if (action === 'check') void this.updates.check().catch(() => {})
         else if (action === 'download') void this.updates.download(true).catch(() => {})
-        else if (action === 'apply' || action === 'rollback') { const body = await this.parseJsonBody(req); await this.updates.requestApply(action === 'rollback', body.force === true) }
+        else if (action === 'apply' || action === 'rollback') { const body = await this.parseJsonBody(req); await this.updates.requestApply(action === 'rollback', body.force === true, body.expectedRevision) }
         else if (action === 'settings') { const body = await this.parseJsonBody(req); if (typeof body.autoDownload !== 'boolean') throw new Error('UPDATE_SETTINGS_INVALID'); await this.updates.settings(body.autoDownload) }
         else { res.writeHead(404).end(); return }
         res.writeHead(action === 'check' || action === 'download' ? 202 : 200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(await this.updates.status(true)))
@@ -1509,7 +1587,7 @@ export class H5Server {
     }
     if (pathname === '/api/session' && method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-      res.end(JSON.stringify({ ok: true, protocols, capabilities: { updates: !this.isolatedRuntime, versionedFrontend: true, reader: true, selfHostExternalValidation: 1, selfHostInternalDataBoundary: H5WorkspaceManager.selfHostInternalDataBoundary, ...(this.isolatedRuntime ? { isolatedH5Runtime: 1 } : {}) }, maintenance: this.maintenance, serverVersion: (require('../../package.json') as { version: string }).version, serverPid: process.pid, serverInstanceId: this.serverInstanceId, runtimeId: process.env.PULSE_RUNTIME_ID, queueScope: createHash('sha256').update(resolve(this.dataDir)).digest('hex').slice(0, 32), deviceId: authedDevice?.id, localAdmin, canBrowseHostPaths, canRegisterProject, canUseTerminal: localAdmin, canEditConfig: localAdmin, canControlAutomation }))
+      res.end(JSON.stringify({ ok: true, protocols, capabilities: { voiceSession:1, desktopSpeech:this.voiceBridge.online, updates: !this.isolatedRuntime, versionedFrontend: true, reader: true, selfHostExternalValidation: 1, selfHostInternalDataBoundary: H5WorkspaceManager.selfHostInternalDataBoundary, ...(this.isolatedRuntime ? { isolatedH5Runtime: 1 } : {}) }, maintenance: this.maintenance, serverVersion: (require('../../package.json') as { version: string }).version, serverPid: process.pid, serverInstanceId: this.serverInstanceId, runtimeId: process.env.PULSE_RUNTIME_ID, queueScope: createHash('sha256').update(resolve(this.dataDir)).digest('hex').slice(0, 32), deviceId: authedDevice?.id, localAdmin, canBrowseHostPaths, canRegisterProject, canUseTerminal: localAdmin, canEditConfig: localAdmin, canControlAutomation }))
       return
     }
 
@@ -1574,7 +1652,11 @@ export class H5Server {
     if (pathname === '/api/assistant' && method === 'GET') {
       const view = await this.assistantView(url.searchParams.get('before') ?? undefined)
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-      res.end(JSON.stringify(view))
+      const voiceTasks=localAdmin?this.voiceEvents.snapshot(id=>{
+        const handle=this.activeRuns.get(id)
+        return Boolean(handle && (!handle.admission || handle.admission()?.phase==='running'))
+      }):undefined
+      res.end(JSON.stringify(voiceTasks ? {...view,voiceTasks}:view))
       return
     }
 
@@ -1757,11 +1839,22 @@ export class H5Server {
       return
     }
 
+    const grant=pathname.match(/^\/api\/devices\/([^/]+)\/dictation$/)
+    if(grant && method==='POST'){
+      if(!localAdmin || !requireSameOrigin()){res.writeHead(403).end();return}
+      const body=await this.parseJsonBody(req)
+      if(typeof body.enabled!=='boolean'){res.writeHead(400).end();return}
+      this.dictations.get(grant[1]!)?.abort()
+      const ok=await this.auth.allowDictation(grant[1]!,body.enabled)
+      res.writeHead(ok?200:404,{'Content-Type':'application/json'}).end(JSON.stringify({ok}));return
+    }
     const revokeMatch = pathname.match(/^\/api\/devices\/([^/]+)\/revoke$/)
     if (revokeMatch && method === 'POST') {
       if (!localAdmin || !requireSameOrigin()) { res.writeHead(403).end(); return }
       const deviceId = revokeMatch[1]
       if (deviceId) {
+        this.dictations.get(deviceId)?.abort()
+        this.voiceBridge.revoke(deviceId)
         const ok = await this.auth.revokeDevice(deviceId)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ ok }))
@@ -2393,18 +2486,58 @@ export class H5Server {
       return
     }
 
+    if(pathname==='/api/voice/dictation' && authedDevice?.scope==='paired'){
+      const id=authedDevice.id
+      if(!secure || authedDevice.voiceDictation!==true || method!=='GET' && !requireSameOrigin()){res.writeHead(403).end();return}
+      res.setHeader('Cache-Control','no-store')
+      if(method==='GET'){res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify({allowed:true}));return}
+      if(method!=='POST'||this.dictations.has(id)){res.writeHead(409).end();return}
+      const abort=new AbortController();this.dictations.set(id,abort)
+      res.on('close',()=>abort.abort())
+      try{
+        const audio=validateDictation((await this.parseJsonBody(req)).audio)
+        if(abort.signal.aborted || (await this.auth.authenticateToken(token))?.voiceDictation!==true)throw Error('VOICE_DEVICE_DENIED')
+        const result=await this.voiceBridge.infer('asr',audio,abort.signal)
+        if(abort.signal.aborted||(await this.auth.authenticateToken(token))?.voiceDictation!==true)throw Error('VOICE_DEVICE_DENIED')
+        res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(result))
+      }catch{res.writeHead(400,{'Content-Type':'application/json'}).end(JSON.stringify({error:'VOICE_LOCAL_UNAVAILABLE'}))}
+      finally{this.dictations.delete(id)}
+      return
+    }
     if (pathname.startsWith('/api/voice/')) {
       if (!localAdmin || method !== 'GET' && !requireSameOrigin()) { res.writeHead(403).end(); return }
       try {
-        const voice = this.voiceService ??= new VoiceService(this.dataDir)
+        const voice = this.voiceService ??= new VoiceService(this.dataDir,(id,base)=>this.sharedVoiceKey(id,base))
+        const abort=new AbortController()
+        res.on('close',()=>abort.abort())
         const body = method === 'GET' ? {} : await this.parseJsonBody(req)
         let result: unknown
-        if (pathname === '/api/voice/config' && method === 'GET') result = await voice.config()
+        if(pathname==='/api/voice/capture' && method==='POST' && typeof body.id==='string' && /^[a-z0-9-]{8,100}$/i.test(body.id) && (body.action==='start'||body.action==='end')){
+          result=await this.voiceBridge.infer(body.action==='start'?'lease-start':'lease-end','browser-'+body.id,abort.signal)
+        }
+        else if(pathname==='/api/voice/providers'&&method==='GET'){
+          const providers=this.configuration?normalizeModelConfig(this.parseConfig(await this.configText())).providers as Record<string,import('../model-config.js').ProviderDefinition>:{}
+          result=Object.entries(providers??{}).flatMap(([id,p])=>{
+            const baseURL=p.baseURL??(p.provider==='openai'?'https://api.openai.com/v1':'')
+            return p.credentialRef && ['openai','openai-compatible'].includes(p.provider) && baseURL ? [{id,name:p.name??id,baseURL}]:[]
+          })
+        }
+        else if (pathname === '/api/voice/config' && method === 'GET') result = await voice.config()
         else if (pathname === '/api/voice/config' && method === 'POST') result = await voice.save(body)
         else if (pathname === '/api/voice/local' && method === 'POST' && (body.kind === 'asr' || body.kind === 'tts')) result = await voice.useLocal(body.kind)
         else if (pathname === '/api/voice/test' && method === 'POST' && (body.kind === 'asr' || body.kind === 'tts')) result = await voice.test(body.kind)
-        else if (pathname === '/api/voice/transcribe' && method === 'POST' && typeof body.audio === 'string') result = await voice.transcribe(body.audio)
-        else if (pathname === '/api/voice/speech' && method === 'POST' && typeof body.text === 'string') result = await voice.speech(body.text)
+        else if (pathname === '/api/voice/transcribe' && method === 'POST' && typeof body.audio === 'string') {
+          const config=await voice.config()
+          if(body.backend && body.backend!==(config.asr.backend??'external'))throw Error('VOICE_CONFIGURATION_CHANGED')
+          result=config.asr.backend==='local'
+            ? await this.voiceBridge.infer('asr',validateDictation(body.audio),abort.signal):await voice.transcribe(body.audio,abort.signal,config)
+        }
+        else if (pathname === '/api/voice/speech' && method === 'POST' && typeof body.text === 'string') {
+          const config=await voice.config()
+          if(body.backend && body.backend!==(config.tts.backend??'external'))throw Error('VOICE_CONFIGURATION_CHANGED')
+          result=config.tts.backend==='local'
+            ? await this.voiceBridge.infer('tts',body.text.slice(0,12000),abort.signal):await voice.speech(body.text,abort.signal,config)
+        }
         else { res.writeHead(400).end(); return }
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(result))
       } catch (error) { res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: error instanceof Error && /^VOICE_/.test(error.message) ? error.message : 'VOICE_CONFIGURATION_OR_SERVICE_FAILED' })) }
@@ -2785,6 +2918,21 @@ export class H5Server {
       }
     }
 
+    const usageMatch = pathname.match(/^\/api\/runs\/(run-[a-zA-Z0-9-]+)\/usage$/)
+    if (usageMatch && method === 'GET') {
+      const runId = usageMatch[1]!
+      const conversationId = await this.host.findConversationByRunId(runId)
+      if (!conversationId) { res.writeHead(404).end(); return }
+      const file = join(this.dataDir, 'conversations', conversationId, 'runs', runId, 'model-budget.json')
+      const usage = await readFile(file,'utf8').then(raw => {
+        const budget = JSON.parse(raw)
+        if (!Number.isSafeInteger(budget.used) || budget.used < 0 || !Array.isArray(budget.usageRows) || budget.usageRows.length > budget.used) return null
+        if(localAdmin&&!budget.workDiagnostics)budget.workDiagnostics=this.host.activeWorkDiagnostics?.(runId)
+        return taskUsage(budget, localAdmin)
+      }).catch(() => null)
+      res.writeHead(200, { 'Content-Type':'application/json', 'Cache-Control':'no-store' }).end(JSON.stringify({ usage }))
+      return
+    }
     const runTraceMatch = pathname.match(/^\/api\/runs\/([^/]+)\/trace$/)
     if (runTraceMatch && method === 'GET') {
       const runId = runTraceMatch[1]
@@ -3103,6 +3251,10 @@ export class H5Server {
           const messages = (await this.host.getMessagePage(conversationId, undefined, 100).catch(() => ({ items: [] }))).items
           const answer = [...messages].reverse().find(message => message.role === 'assistant')?.text ?? outcome.text ?? ''
           const state = workspaceResult?.status === 'conflict' ? 'conflict' : workspaceResult?.status === 'pending' ? 'pending' : outcome.status === 'succeeded' ? 'succeeded' : outcome.status === 'cancelled' ? 'cancelled' : 'failed'
+          if(state==='succeeded' || state==='failed'){
+            const final=messages.slice().reverse().find(m=>m.role==='assistant' && m.runId===runId && (!m.messageKind || m.messageKind==='reply'))
+            if(final?.text)this.voiceEvents.conclusion(conversationId,runId,final.text)
+          }
           const artifacts = await this.host.listArtifacts(conversationId).catch(() => [])
           const locations = artifacts.filter(item => item.workspaceState === 'isolated').slice(-10).map(item => `${item.path}（实际位置：${item.absolutePath}）`).join('\n')
           const suffix = (state === 'conflict' ? '\n\n工作区结果已保留，但与项目最新修改有冲突，需要人工处理。' : state === 'pending' ? '\n\n工作结果已保留，验收未通过或状态不完整，尚未合入项目。' : '') + (locations ? `\n\n以下文件保存在本次工作目录，尚未合入项目；打开工作会话可查看或下载：\n${locations}` : '')
@@ -3486,6 +3638,11 @@ function publicInteraction(interaction: { groupId: string; kind: 'ask' | 'approv
       const safe: Record<string, unknown> = {}
       if (interaction.kind === 'ask') {
         for (const key of ['kind', 'type', 'prompt', 'context', 'placeholder', 'defaultValue', 'min', 'max'] as const) if (input[key] !== undefined) safe[key] = input[key]
+        if (['plan-execution','intent-clarification','intent-release'].includes(String(input.decisionScope)) &&
+            typeof input.decisionId==='string' && /^(?:plan-execution|intent):[a-f0-9]{64}$/.test(input.decisionId)) {
+          safe.decisionScope = input.decisionScope
+          safe.decisionId = input.decisionId
+        }
         if (Array.isArray(input.options)) safe.options = input.options.filter(item => typeof item === 'string' || Boolean(item && typeof item === 'object' && !Array.isArray(item) && typeof (item as Record<string, JsonValue>).value === 'string'))
       } else {
         if (input.execPolicy) safe.execPolicy = input.execPolicy
@@ -3498,6 +3655,11 @@ function publicInteraction(interaction: { groupId: string; kind: 'ask' | 'approv
             const call = item as Record<string, JsonValue>
             const args = call.input && typeof call.input === 'object' && !Array.isArray(call.input) ? call.input as Record<string, JsonValue> : call.arguments && typeof call.arguments === 'object' && !Array.isArray(call.arguments) ? call.arguments as Record<string, JsonValue> : {}
             const details: Record<string, unknown> = {}
+            if (call.toolName === 'work.stop' || call.name === 'work.stop') {
+              for (const key of ['conversationId', 'expectedRunId'] as const) {
+                if (typeof args[key] === 'string' && /^[a-zA-Z0-9_-]{1,256}$/.test(args[key])) details[key] = args[key]
+              }
+            }
             for (const key of ['path', 'source', 'destination', 'command', 'cwd'] as const) if (typeof args[key] === 'string') details[key] = String(args[key]).slice(0, 2_000)
             if (Array.isArray(args.args)) details.args = args.args.filter((value) => typeof value === 'string').slice(0, 20).map((value) => String(value).slice(0, 300))
             return [{ toolName: typeof call.toolName === 'string' ? call.toolName : typeof call.name === 'string' ? call.name : 'tool', details }]

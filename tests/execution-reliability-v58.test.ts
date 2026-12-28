@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { PulseRuntime, FileRuntimePersistenceBackend } from '@hunterzhu/pulse-runtime'
+import { buildTaskControllerProgram as frozenV58 } from '../packages/server/src/task-controller/program-v58.js'
 import { buildTaskControllerProgram } from '../packages/server/src/task-controller/program.js'
 import { buildTaskControllerProgram as legacy } from '../packages/server/src/task-controller/program-v57.js'
 import { emptyReliability, excludeEvidence, mergeReliability, observeCycle, observeEnvironment, progressFacts } from '../packages/server/src/task-controller/reliability.js'
@@ -113,14 +114,14 @@ describe('actual controller execution and persistence',()=>{
   it.each(['57','58'])('restores the saved v%s program without rebinding it or replaying settled effects',async version=>{
     const root=await mkdtemp(join(tmpdir(),'pulse-v58-restore-')),backend=new FileRuntimePersistenceBackend(join(root,'runtime.json'))
     const options={system:'fixture',toolNames:[],approvalMode:'auto' as const,maxTurns:16}
-    const program=(version==='57'?legacy:buildTaskControllerProgram)(options)
+    const program=(version==='57'?legacy:frozenV58)(options)
     const runtime=new PulseRuntime()
     try{
       const state=initialController(16)
       if(version==='58')state.reliability={...emptyReliability(),excludedRefs:['old-read'],cycles:{c:{seen:['file-version-1'],processed:['round-1','round-2'],noProgress:7,phase:'correct'}}}
       const {agentId,laneId}=runtime.createAgent({goal:'fixture',program,initialGlobal:{taskController:state} as any})
       await runtime.persist(backend)
-      const restored=await PulseRuntime.restore(backend,{programs:[legacy(options),buildTaskControllerProgram(options)]})
+      const restored=await PulseRuntime.restore(backend,{programs:[legacy(options),frozenV58(options),buildTaskControllerProgram(options)]})
       try{
         expect(restored.state.lanes.get(laneId)?.resume.programVersion).toBe(version);expect(restored.state.agents.has(agentId)).toBe(true);expect(restored.state.effects.size).toBe(0)
         const agent=restored.state.agents.get(agentId)!,global=agent.globalVersions.get(agent.latestGlobalVersion)

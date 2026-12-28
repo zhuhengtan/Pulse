@@ -12,6 +12,12 @@ export function containsWorkspacePath(root: string, path: string): boolean {
   return rel === '' || rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
 }
 
+export function workspaceRelativePath(path: string, roots: readonly string[]): string {
+  if (!isAbsolute(path)) return path
+  const root = roots.find(candidate => containsWorkspacePath(candidate, path))
+  return root === undefined ? path : relative(root, path).split(sep).join('/') || '.'
+}
+
 export async function captureWorkspaceAccess(primary: string, folders: readonly string[] = []): Promise<WorkspaceAccessSnapshot> {
   if (folders.length > 16 || folders.some(path => typeof path !== 'string' || !path.trim())) throw failure('PROJECT_FOLDERS_INVALID')
   const primaryRoot = await realpath(primary)

@@ -22,6 +22,8 @@ export function WindowedMessages({ items, container, follow }: {
         const sync = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(() => setViewport({ top: el.scrollTop, height: el.clientHeight || 900 })); };
         el.addEventListener('scroll', sync, { passive: true });
         sync();
+        const viewportObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(sync) : null;
+        viewportObserver?.observe(el);
         if (typeof ResizeObserver !== 'undefined') {
             observer.current = new ResizeObserver(entries => {
                 let changed = false, adjustment = 0;
@@ -48,7 +50,7 @@ export function WindowedMessages({ items, container, follow }: {
             for (const node of nodes.current.keys())
                 observer.current.observe(node);
         }
-        return () => { cancelAnimationFrame(frame); el.removeEventListener('scroll', sync); observer.current?.disconnect(); observer.current = null; nodes.current.clear(); };
+        return () => { viewportObserver?.disconnect(); cancelAnimationFrame(frame); el.removeEventListener('scroll', sync); observer.current?.disconnect(); observer.current = null; nodes.current.clear(); };
     }, [container, follow, virtualized]);
     const offsets = [0];
     for (const item of items)

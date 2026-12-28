@@ -8,6 +8,21 @@ import { initialController, unmetGoalCanChangeApproach, recoverUnmetGoal, contro
 import { failureRecord } from '../packages/server/src/task-controller/recovery.js'
 import { takeOverCurrentController } from '../packages/server/src/task-controller/takeover.js'
 import { projectRunHealth } from '../packages/server/src/run-presentation.js'
+it('does not reopen an unchanged failure by oscillating between unmet scopes',()=>{
+  const state=initialController(96)
+  for (const scope of ['a','b']) {
+    state.tasks=[task()]
+    state.recoveryScope=scope
+    expect(unmetGoalCanChangeApproach(state)).toBe(true)
+    recoverUnmetGoal(state)
+  }
+  state.tasks=[task()]
+  state.recoveryScope='a'
+  expect(unmetGoalCanChangeApproach(state)).toBe(false)
+  state.evidenceKeys=['new-observation']
+  expect(unmetGoalCanChangeApproach(state)).toBe(true)
+})
+
 const cleanups: Array<() => Promise<unknown>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
 const task = () => ({ id: 'deliver', kind: 'edit' as const, goal: 'Deliver the requested module', criterionIds: ['c'], check: 'Original caller checks pass', dependsOn: [], status: 'blocked' as const, attempts: 1, evidenceRefs: ['r1'], note: 'PROVIDER_NETWORK_ERROR: unavailable' })
@@ -26,10 +41,14 @@ it('continues beyond three recoveries when actual evidence advances, then bounds
     expect(unmetGoalCanChangeApproach(state)).toBe(true); recoverUnmetGoal(state)
   }
   expect(state.goalRecoveries).toBe(5)
-  for (let i = 0; i < 7; i++) { state.tasks = [task()]; expect(unmetGoalCanChangeApproach(state)).toBe(true); recoverUnmetGoal(state) }
-  state.tasks = [task()]
-  expect(unmetGoalCanChangeApproach(state)).toBe(false)
-  expect(state.recoveryAttempts).toHaveLength(12)
+  // The first unchanged recovery already tried the alternative.
+  for (let i = 0; i < 8; i++) {
+    state.tasks = [{...task(), id:'renamed-'+i, goal:'Try again '+i, evidenceRefs:['result-'+i]}]
+    expect(unmetGoalCanChangeApproach(state)).toBe(false)
+  }
+  expect(state.recoveryAttempts).toHaveLength(5)
+  state.evidenceKeys = ['confirmed-fact-5']
+  expect(unmetGoalCanChangeApproach(state)).toBe(true)
 })
 it('recovers unavailable verification without discarding a passed delivery or failed checks', () => {
   const state = initialController(96)
@@ -93,7 +112,7 @@ it('takes a pending old-controller question into the current engine without repl
   const restored = await PulseRuntime.restore(backend, { builtinHumanEffects: true, programs: [current], recoveryFingerprints: fingerprints, effectExecutor: async () => ({ value: null, status: 'failed', error: { code: 'TASK_MODEL_CALL_BUDGET_EXHAUSTED', message: 'Fixture ends at diagnosis' } }) })
   cleanups.push(() => restored.shutdown())
   const lane = restored.state.lanes.get(restored.state.agents.get(agentId)!.rootLaneId)!
-  expect(lane.resume.programVersion).toBe('58')
+  expect(lane.resume.programVersion).toBe('60')
   expect(lane.context.state).toMatchObject({ taskTakeoverRequired: true })
   const pending = [...restored.state.effects.values()].find(effect => effect.kind === 'human' && !effect.outcome)!
   expect(pending).toBeDefined()

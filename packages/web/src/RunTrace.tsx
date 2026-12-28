@@ -1,3 +1,4 @@
+import { TaskUsage } from './TaskUsage.js'
 import { presentRun, shellProcessPending, completeRunHealth, type RunCompletion } from '@hunterzhu/pulse-server/run-presentation'
 import { admissionLabel } from './run-status.js'
 import { Icon } from './Icon.js'
@@ -337,7 +338,7 @@ function RunProgress({ trace, running, includeThoughts = false, showModels = fal
 }
 
 /** One disclosure per run: public progress folds with technical details at completion. */
-export function RunTraceView({ trace, running: streamRunning, onDiffClick, compact = false }: { trace: TraceState; running: boolean; onDiffClick?: ((path: string) => void) | undefined; compact?: boolean }) {
+export function RunTraceView({ trace, running: streamRunning, onDiffClick, compact = false, runId, transport }: { runId?: string; transport?: PulseWebTransport; trace: TraceState; running: boolean; onDiffClick?: ((path: string) => void) | undefined; compact?: boolean }) {
   const running = streamRunning && !trace.outcome
   const presentation = presentRun({ state: trace.outcome ?? 'running', ...(trace.completion ? { completion: trace.completion } : {}) })
   const [userOpen, setUserOpen] = useState<boolean | undefined>(undefined)
@@ -366,6 +367,7 @@ export function RunTraceView({ trace, running: streamRunning, onDiffClick, compa
     </PulseButton>
     {problem && <p className="run-trace-problem">{problem}</p>}
     {open && <div id={bodyId} className="run-trace-body" role="region" aria-label="执行过程" tabIndex={0}>
+      {runId && transport && <TaskUsage key={runId} runId={runId} transport={transport} running={running}/>}
       {trace.order.length === 0 ? <p className="trace-empty">暂无可用过程记录</p> : <div className="run-trace-details"><small className="run-trace-statistics">{summary(trace, running)}</small>{roots.flatMap(render)}</div>}
     </div>}
   </div></OpenDiffContext.Provider>
@@ -386,5 +388,5 @@ export function PersistedRunTrace({ runId, transport, onDiffClick }: { runId: st
   if (load?.runId !== runId || load.transport !== transport) return null
   if (load.error) return <div className="run-trace run-trace-unavailable" role="status"><span>过程记录暂不可用</span><PulseButton type="button" aria-label="重试加载执行过程" onClick={() => setRetry(value => value + 1)}>重试</PulseButton></div>
   if (!load.trace) return null
-  return <RunTraceView key={runId} trace={load.trace} running={false} onDiffClick={onDiffClick} />
+  return <RunTraceView key={runId} runId={runId} transport={transport} trace={load.trace} running={false} onDiffClick={onDiffClick} />
 }

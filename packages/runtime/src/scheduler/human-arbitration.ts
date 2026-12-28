@@ -41,6 +41,7 @@ export interface HumanArbitrationDecision {
   targetEffectId?: string
   reason?: string
   modelId: string
+  decisionMetadata?: JsonValue
   response?: string
 }
 

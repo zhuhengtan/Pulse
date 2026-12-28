@@ -84,10 +84,11 @@ it('preserves an incomplete verdict and its concrete blocker',async()=>{
     const usage=await f.run.usage(),state=JSON.parse(await readFile(join(f.directory,'task-controller.json'),'utf8'))
     expect(usage.modelCalls).toBeLessThanOrEqual(32);expect(usage.modelCalls).toBe(f.count().calls)
     expect(f.count().summaries).toBe(1)
-    expect(state.goalRecoveries).toBeGreaterThan(0);expect(state.recoveryNoProgress).toBeGreaterThan(0)
-    expect((await f.run.taskOutcome())?.blockers).toContainEqual(expect.objectContaining({code:'REVIEW_ATTEMPTS_EXHAUSTED'}))
+    expect(state.goalRecoveries).toBe(1);expect(state.recoveryNoProgress).toBe(0)
+    expect(state.tasks.map((task:any)=>task.status)).toEqual(['passed','blocked'])
+    expect((await f.run.taskOutcome())?.blockers).toContainEqual(expect.objectContaining({code:'TASK_UNVERIFIED',reason:'配置验证受环境限制'}))
   }finally{await f.close()}
-// Incomplete verification retains repeated recovery and the 32-call budget.
+// Incomplete verification retains one scoped recovery and the 32-call budget.
 // Hosted Mac exceeded 30s; this is a whole-Host envelope, not a provider limit.
 }, 60_000)
 it('does not start the optional presentation model after cancellation',async()=>{

@@ -189,8 +189,10 @@ export class ConversationData {
                     revision?: number;
                 };
                 if (result.changed) {
-                    for (const listener of this.listeners)
-                        listener(result.revision ?? 0);
+                    for (const listener of this.listeners) {
+                        try { listener(result.revision ?? 0); }
+                        catch { process.emitWarning('A data change listener threw synchronously', { code: 'DATA_CHANGE_LISTENER_FAILED' }); }
+                    }
                     continue;
                 }
                 const item = this.pending.get(result.id!);
@@ -227,6 +229,7 @@ export class ConversationData {
         return new Promise<T>((resolveCall, reject) => {
             if (this.pending.size >= 256) { reject(new Error('DATA_QUEUE_FULL')); return; }
             const id = ++this.serial;
+            const payload = JSON.stringify({ id, method, args, ...(process.env.PULSE_UPDATE_TOKEN ? { updateToken: process.env.PULSE_UPDATE_TOKEN } : {}) }) + '\n';
             const timer = setTimeout(() => {
                 // Native synchronous work can delay timers and socket callbacks
                 // together. Drain ready I/O before rejecting an already queued
@@ -239,7 +242,7 @@ export class ConversationData {
             }, 10000);
             this.pending.set(id, { resolve: value => resolveCall(value as T), reject, timer });
             this.socket!.ref();
-            this.socket!.write(JSON.stringify({ id, method, args, ...(process.env.PULSE_UPDATE_TOKEN ? { updateToken: process.env.PULSE_UPDATE_TOKEN } : {}) }) + '\n');
+            this.socket!.write(payload);
         });
     }
     close(): Promise<void> {

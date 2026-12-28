@@ -148,7 +148,11 @@ it('bounds alternative verification attempts and preserves the failed criterion'
   const { agentId } = runtime.createAgent({ goal: 'Verify runner', program, initialGlobal: globals })
   expect((await runtime.start(agentId).outcome()).status).toBe('succeeded')
   const agent = runtime.state.agents.get(agentId)!, result = agent.globalVersions.get(agent.latestGlobalVersion) as any
-  expect(plans).toBeGreaterThan(1); expect(plans).toBeLessThanOrEqual(96); expect(work).toBeLessThanOrEqual(96)
+  // One original plan, one local correction and then a hard stop on unchanged evidence.
+  expect(plans).toBe(1)
+  expect(work).toBe(2)
+  expect(result.taskController.recoveryDecisions).toMatchObject({ 'verify-only': 1, 'stop-no-progress': 1 })
+  expect(result.taskOutcome.criteria).toEqual([expect.objectContaining({ criterionId:'s', status:'unverifiable', evidenceRefs:[] })])
   expect(result.taskOutcome.status).toBe('incomplete')
   expect(JSON.stringify(result.taskController)).toMatch(/NO_PROGRESS|DELIVERY_UNMET|Missing check/)
 })

@@ -60,3 +60,15 @@ it('supports keyboard hold and escape cancellation without sending a message',as
  expect(f.stop).toHaveBeenCalledOnce();expect(f.send).not.toHaveBeenCalled();expect(f.view.queryByRole('status')).toBeNull()
 })
 it('leaves work-mode composer behavior unchanged',()=>{const f=fixture('work');expect(f.view.queryByRole('button',{name:'按住说话'})).toBeNull()})
+
+it('rolls back interim text on a swipe without changing the original draft',async()=>{
+ const f=fixture();act(()=>editorOf(f.view).commands.insertContent('原文'))
+ fireEvent.pointerDown(f.view.getByRole('button',{name:'按住说话'}),{button:0,pointerId:5,clientY:200})
+ await waitFor(()=>expect(f.processors.length).toBe(1))
+ act(()=>f.speech(5))
+ await waitFor(()=>expect(editorOf(f.view).getText()).toContain('临时文字'))
+ fireEvent.pointerMove(window,{pointerId:5,clientY:102})
+ expect(editorOf(f.view).getText()).toBe('原文')
+ expect(f.send).not.toHaveBeenCalled()
+ expect(f.stop).toHaveBeenCalledOnce()
+})

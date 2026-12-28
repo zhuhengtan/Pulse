@@ -67,3 +67,16 @@ it('keeps the card and draft when closing fails, then allows retry', async () =>
   fireEvent.click(view.getByRole('button', { name: '不作答并关闭' }))
   await waitFor(() => expect(submit).toHaveBeenCalledTimes(2))
 })
+it('never restores a release of restrictions from an old draft',async()=>{
+  localStorage.setItem('pulse-web-interaction:run-1:group-1',JSON.stringify({q1:{value:'confirm'}}))
+  const submit=vi.fn(async()=>true)
+  const interaction=question()
+  interaction.items[0]!.input={type:'choice',prompt:'是否解除暂停？',decisionScope:'intent-release',options:[{label:'保持限制',value:'cancel'},{label:'解除此限制',value:'confirm'}]}
+  const view=render(<InteractionPanel interaction={interaction} reviewNote="" delegated submit={submit}/>)
+  const send=view.getByRole('button',{name:'提交回答'})
+  expect(send.hasAttribute('disabled')).toBe(true)
+  fireEvent.click(view.getByRole('button',{name:'解除此限制'}))
+  fireEvent.change(view.getByRole('textbox'),{target:{value:'等我确认后才继续'}})
+  fireEvent.click(send)
+  await waitFor(()=>expect(submit).toHaveBeenCalledWith([{effectId:'q1',value:{text:'等我确认后才继续'}}]))
+})

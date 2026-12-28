@@ -21,8 +21,9 @@ export function MonacoDiff({ hunk, path, split, wrap }: { hunk: DiffHunk; path: 
       const name = path.split('/').at(-1) ?? path
       const language = monaco.languages.getLanguages().find(item => item.filenames?.includes(name) || item.extensions?.some(ext => name.endsWith(ext)))?.id ?? 'plaintext'
       const original = monaco.editor.createModel(hunk.original, language)
+      resources.push(original)
       const modified = monaco.editor.createModel(hunk.modified, language)
-      resources.push(original, modified)
+      resources.push(modified)
       const media = window.matchMedia('(prefers-color-scheme: dark)')
       const syncTheme = () => {
         const theme = document.documentElement.dataset.theme ?? 'system'
@@ -50,11 +51,10 @@ export function MonacoDiff({ hunk, path, split, wrap }: { hunk: DiffHunk; path: 
       diff.getModifiedEditor().updateOptions({ lineNumbers: sourceLineNumber(hunk.modified, hunk.newStart) })
       instance.current = diff
       const observer = new MutationObserver(syncTheme)
+      resources.unshift({ dispose: () => observer.disconnect() })
       observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
       media.addEventListener('change', syncTheme)
-      resources.unshift({ dispose: () => {
-        observer.disconnect(); media.removeEventListener('change', syncTheme)
-      } })
+      resources.splice(1, 0, { dispose: () => media.removeEventListener('change', syncTheme) })
       setStatus('ready')
     }).catch(() => { release(); if (!disposed) setStatus('error') })
     return () => { disposed = true; release() }

@@ -1,6 +1,10 @@
+import { cacheWorkPrefix, stableSchema } from './openai-cache.js'
+import { officialOpenAI, prepareOpenAIOutput } from './openai-schema.js'
 import { reasoningRequestError, rejectedReasoningParameter, resolveReasoningSupport } from './reasoning-effort.js'
 import type { ReasoningEffort } from '@hunterzhu/pulse-runtime'
-import { RequestDiagnostics } from './request-diagnostics.js'
+import { ToolTimeline } from './tool-timeline.js'
+import { compactFinalReview } from './review-wire.js'
+import { RequestDiagnostics, cacheComparison } from './request-diagnostics.js'
 import { ResponsesWebSocketPool } from './responses-websocket.js'
 import { createHash, randomUUID as randomConnectionKey } from 'node:crypto'
 import type { JsonValue, LLMResult } from '@hunterzhu/pulse-runtime'
@@ -17,12 +21,13 @@ const digest = (value: unknown): string => createHash('sha256').update(JSON.stri
 
 /** Explicit stateless Responses protocol. Never retries using another endpoint or protocol. */
 export class ResponsesAdapter implements ProviderAdapter {
+  private readonly timeline = new ToolTimeline()
   private readonly diagnostics = new RequestDiagnostics()
   readonly name = 'OpenAI Responses'
   private readonly endpoint: string
   private readonly sockets = new ResponsesWebSocketPool()
-  dispose(): void { this.sockets.dispose() }
-  releaseConnectionScope(scope: string): void { this.sockets.releaseScope(scope) }
+  dispose(): void { this.timeline.release(); this.diagnostics.release(); this.sockets.dispose() }
+  releaseConnectionScope(scope: string): void { this.timeline.release(scope); this.diagnostics.release(scope); this.sockets.releaseScope(scope) }
   private readonly probe = new DynamicCapabilityProbe()
   constructor(readonly id: string, private readonly config: ProviderPresetConfig) {
     this.config = structuredClone(config)
@@ -45,13 +50,63 @@ export class ResponsesAdapter implements ProviderAdapter {
     const strict = params.strictReasoning === true && effort !== undefined
     const provider = this.config.provider, model = canonical.model ?? ''
     if (strict && !resolveReasoningSupport(provider, model, params.supportedReasoningEfforts).levels.includes(effort)) throw reasoningRequestError(provider, model, effort)
-    const capability = resolveModelCapability(canonical.model, this.config.provider, this.config.capabilityProfile, this.config.baseURL)
+    if (params.workPhase && canonical.structuredOutput && officialOpenAI(provider,this.config.baseURL))
+      canonical.structuredOutput.schema = stableSchema(canonical.structuredOutput.schema)
+    const capability = prepareOpenAIOutput(canonical, resolveModelCapability(canonical.model, this.config.provider, this.config.capabilityProfile, this.config.baseURL), provider, this.config.baseURL)
     // This adapter never probes by retrying. Chat capability rejection caches
     // must not suppress features on an explicitly selected Responses service.
     const { request: adapted } = adaptCanonicalRequest(canonical, capability, this.probe, toolNameAliases, strict)
     const scope = this.scope(canonical.model, strict ? effort : undefined)
     const body = responsesPayload(adapted, scope, capability)
-    params.onRequest?.(this.diagnostics.measure(params.connectionKey ?? 'direct', body))
+    // Schema fallback prepends a system instruction. Resolve the trusted
+    // source by position, never by matching arbitrary user text.
+    const offset = adapted.messages.length - canonical.messages.length
+    // Lowering can omit empty items. Never move an unrelated user message
+    // into the receipt group if a provider transform shifted its position.
+    const layout = params.cacheLayout
+    const review = layout?.review
+    const first = adapted.messages.findIndex(m => m.role === 'user')
+    const exactReview = review && params.request.privacy === 'public' &&
+      adapted.messages.length === (body.input as unknown[]).length &&
+      (review.results < 0 || adapted.messages[first + review.results]?.name === 'results')
+    const wireLayout = layout && {...layout}
+    if (wireLayout && !exactReview) delete wireLayout.review
+    if (wireLayout?.sharedRules && (params.request.privacy!=='public' ||
+        (body.input as Array<{content?:unknown}>)[first]?.content!==adapted.messages[first]?.content ||
+        adapted.messages[first]?.content!==params.request.contextSpec?.providerHistory?.[0]?.content)) delete wireLayout.sharedRules
+    const http = this.config.responsesTransport !== 'websocket'
+    const instruction = adapted.messages.findIndex(m=>m.name==='instruction')
+    const expand = http && exactReview && wireLayout && params.workPhase==='final-verification' && offset===0 &&
+      /^gpt-6\.2-(sol|astra)(-\d{4}-\d{2}-\d{2})?$/.test(model) && officialOpenAI(provider,this.config.baseURL)
+      ? compactFinalReview(body,wireLayout,instruction) : undefined
+    const cache = cacheWorkPrefix(body, provider, this.config.baseURL, params.workPhase, wireLayout, offset, toolNameAliases)
+    const group = params.diagnosticScope && wireLayout && params.request.privacy === 'public'
+      ? digest([params.diagnosticScope,scope,params.request.policyVersion,params.request.toolSetVersion,effort,wireLayout.promptVersion]) : undefined
+    const phase=exactReview ? 'review' : params.workPhase
+    const key=wireLayout ? digest([params.connectionKey,scope,params.request.privacy,params.request.policyVersion,
+      params.request.toolSetVersion,phase,wireLayout.promptVersion]) : params.connectionKey ?? 'direct'
+    const owner=http && cache && group ? params.diagnosticScope : undefined
+    const commitTools=owner && phase==='work' && wireLayout?.sharedRules && params.connectionKey &&
+      /^gpt-6\.2-(sol|astra)(-\d{4}-\d{2}-\d{2})?$/.test(model)
+      ? this.timeline.prepare(owner,digest([owner,scope,params.connectionKey,effort,params.request.policyVersion,
+          wireLayout.promptVersion,params.request.contextSpec?.journal?.segment]),body) : undefined
+    const pending=this.diagnostics.prepare(key,body,group,cache?.prefixSegments,owner,phase,phase==='work' ? params.request.contextSpec?.journal?.segment : undefined)
+    params.onRequest?.({ ...cache, standardSol: model === 'gpt-6.2-sol' && officialOpenAI(provider, this.config.baseURL),
+      ...pending.diagnostic, apiMode: 'responses', outputMode: adapted.structuredOutput?.mode ?? (params.outputSchema === undefined ? 'text' : 'local') })
+    const finish=(terminal:unknown)=>{
+      const raw=record(terminal)
+      const normalized=normalizeResponses(terminal, toolNameAliases, scope)
+      const result=expand ? expand(normalized) : normalized
+      if (pending.diagnostic.comparisonScope) params.onComparison?.(cacheComparison(raw?.prompt_cache_diagnostics))
+      if (raw?.service_tier && raw.service_tier!=='default') params.onComparison?.({standardSol:false})
+      if (raw?.status==='completed' && result.finishReason!=='refusal' && (!expand || result.structured)) {
+        const metadata=record(normalized.providerContinuation?.metadata)
+        const items=Array.isArray(metadata?.items)?metadata.items:[]
+        pending.complete(raw.id,items)
+        commitTools?.(items)
+      }
+      return result
+    }
     if (this.config.responsesTransport === 'websocket') {
       const connectionKey = params.connectionKey ?? randomConnectionKey()
       try {
@@ -65,7 +120,7 @@ export class ResponsesAdapter implements ProviderAdapter {
           nativeItems: response => nativeItems(record(response)?.output),
         })
         params.signal.throwIfAborted()
-        return normalizeResponses(terminal, toolNameAliases, scope)
+        return finish(terminal)
       } catch (cause) {
         if (strict && rejectedReasoningParameter(cause)) throw reasoningRequestError(provider, model, effort)
         throw cause
@@ -95,7 +150,7 @@ export class ResponsesAdapter implements ProviderAdapter {
         if (terminal === undefined) throw providerResponseError('PROVIDER_STREAM_INCOMPLETE')
       } else terminal = await parseProviderJson(response)
       if (params.signal.aborted) throw Object.assign(new Error('Provider request was cancelled.'), { code: 'PROVIDER_REQUEST_CANCELLED', retryable: false })
-      return normalizeResponses(terminal, toolNameAliases, scope)
+      return finish(terminal)
     } catch (cause) {
       if (params.signal.aborted) throw Object.assign(new Error('Provider request was cancelled.'), { code: 'PROVIDER_REQUEST_CANCELLED', retryable: false, cause })
       if (strict && rejectedReasoningParameter(cause)) throw reasoningRequestError(provider, model, effort)

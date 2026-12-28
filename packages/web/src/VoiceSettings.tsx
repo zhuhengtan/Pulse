@@ -1,13 +1,18 @@
+import {VoiceProbe} from './VoiceProbe.js'
+import {startVoiceCall} from './VoicePanel.js'
+import {voiceMetrics} from './voice-call.js'
+import { Icon } from './Icon.js'
+import { SettingsDisclosure, SettingsRow, SettingsSection } from './SettingsKit.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, AutoComplete, Button, Card, Collapse, Input, InputNumber, Select, Switch, Tag, Progress, Tabs } from 'antd'
 import { usePulseDialogs } from './PulseControls.js'
 import type { PulseWebTransport } from './transport.js'
 import './voice-settings.css'
 
-type Connection = { backend?: 'local' | 'external'; baseURL: string; model: string; voice?: string; language?: string; speed?: number; credentialRef?: string }
-type Config = { enabled: boolean; wakeEnabled?: boolean; autoSpeak?: boolean; name: string; microphoneId: string; speakerId?: string; followupSeconds: number; speakerThreshold: number; wakeThreshold: number; asr: Connection; tts: Connection }
+type Connection = { providerId?:string; backend?: 'local' | 'external'; baseURL: string; model: string; voice?: string; language?: string; speed?: number; credentialRef?: string }
+type Config = { bargeIn?:boolean; speechMode?:"brief"|"full"; vocabulary?:string[]; enabled: boolean; wakeEnabled?: boolean; autoSpeak?: boolean; name: string; microphoneId: string; speakerId?: string; followupSeconds: number; speakerThreshold: number; wakeThreshold: number; asr: Connection; tts: Connection }
 type LocalInstall = { upgradeAvailable?: boolean; ready: boolean; installing: boolean; stage?: string; received?: number; total?: number; error?: string }
-type Status = { outputDevices?: Array<{ id: string; label: string }>; outputState?: { state: 'ready' | 'unavailable' | 'error'; deviceId: string }; wakeEnabled?: boolean; localSpeech?: { asr: LocalInstall; tts: LocalInstall; voices: Array<{ id: string; name: string }>; models: { asr: string; tts: string } }; connection?: Connection; status: string; running: boolean; modelsReady: boolean; enrolled: boolean; paused: boolean; devices: Array<{ id: string; label: string }>; capturePeak?: number; maxAudioPeak?: number; samplesReceived?: number; lastAudioAt?: number }
+type Status = { voiceSession?:number; enrollment?:{count:number;issue?:string};checkingVoice?:boolean;freeBytes?:number;diagnostics?:ReturnType<typeof voiceMetrics.snapshot>; outputDevices?: Array<{ id: string; label: string }>; outputState?: { state: 'ready' | 'unavailable' | 'error'; deviceId: string }; wakeEnabled?: boolean; localSpeech?: { asr: LocalInstall; tts: LocalInstall; voices: Array<{ id: string; name: string }>; models: { asr: string; tts: string } }; connection?: Connection; status: string; running: boolean; modelsReady: boolean; enrolled: boolean; paused: boolean; devices: Array<{ id: string; label: string }>; capturePeak?: number; maxAudioPeak?: number; samplesReceived?: number; lastAudioAt?: number }
 type Keys = { asrKey?: string | null; ttsKey?: string | null }
 type Kind = 'asr' | 'tts'
 
@@ -31,7 +36,7 @@ function failure(error: unknown): string {
   return text
 }
 
-export function VoiceSettings({ transport, canManage, onDirtyChange }: { transport: PulseWebTransport; canManage: boolean; onDirtyChange?: (dirty: boolean) => void }) {
+export function VoiceSettings({ transport, destination, active = true, canManage, onDirtyChange }: { active?: boolean; destination?: {target?:string} | undefined; transport: PulseWebTransport; canManage: boolean; onDirtyChange?: (dirty: boolean) => void }) {
   const dialogs = usePulseDialogs()
   const preview = useRef<HTMLAudioElement | undefined>(undefined)
   const desktopPreview = useRef(false)
@@ -45,9 +50,16 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
   const [keys, setKeys] = useState<Keys>({})
   const [busy, setBusy] = useState('')
   const [activeTab, setActiveTab] = useState('models')
+  useEffect(() => {
+    if (destination?.target) setActiveTab(destination.target === 'voice-service' ? 'models' : 'wake')
+  }, [destination])
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [models, setModels] = useState<Partial<Record<Kind, string[]>>>({})
+  const [connected,setConnected]=useState<boolean>()
+  useEffect(()=>active&&canManage?transport.onConnection?.(setConnected):undefined,[active,canManage,transport])
+  const [wakeSetup,selectWake]=useState(false)
+  const [providers,setProviders]=useState<{id:string;name:string;baseURL:string}[]>([])
   const desktop = Boolean(window.pulseDesktop)
   const dirty = Boolean(config && saved && (JSON.stringify(config) !== JSON.stringify(saved) || Object.values(keys).some(value => value === null || Boolean(value?.trim()))))
   useEffect(() => { alive.current = true; return () => { alive.current = false; stopPreview() } }, [])
@@ -60,12 +72,13 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
   }, [transport])
   const load = useCallback(async () => {
     setError('')
-    try { const value = await api<Config>('/api/voice/config'); if (alive.current) { setConfig(value); setSaved(value) } }
+    try { const value = await api<Config>('/api/voice/config'); if (alive.current) { setConnected(true);setConfig(value); setSaved(value) } }
     catch (cause) { if (alive.current) setError(failure(cause)) }
   }, [api])
+  useEffect(() => { if (!active) stopPreview() }, [active])
   useEffect(() => { if (canManage) void load() }, [canManage, load])
   useEffect(() => {
-    if (!canManage || !desktop) return
+    if (!active || !canManage || !desktop) return
     let cancelled = false, pending = false
     const refresh = async () => {
       if (pending) return
@@ -78,7 +91,7 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
     void refresh()
     const timer = setInterval(() => void refresh(), 2000)
     return () => { cancelled = true; clearInterval(timer) }
-  }, [api, canManage, desktop])
+  }, [api, active, canManage, desktop])
 
   const run = async (name: string, work: () => Promise<void>) => {
     if (busy) return
@@ -106,6 +119,7 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
       else if (value?.trim()) credentials[`${kind}Key`] = value.trim()
     }
     const value = await api<Config>('/api/voice/config', { ...config, ...credentials })
+    if(saved && (saved.microphoneId!==value.microphoneId || saved.speakerId!==value.speakerId || saved.asr.backend!==value.asr.backend || saved.tts.backend!==value.tts.backend))preempt()
     if (alive.current) { setConfig(value); setSaved(value); setKeys({}); setNotice('设置已保存') }
   }
   const toggleEnabled = (enabled: boolean) => run('toggle', async () => {
@@ -115,7 +129,7 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
     if (!alive.current) return
     setSaved(value)
     setConfig(current => current ? { ...current, enabled } : value)
-    if (!enabled) stopPreview()
+    if (!enabled) {preempt();stopPreview()}
     if (desktop) {
       statusRevision.current++
       const next = await api<Status>(`/api/desktop/voice/${enabled ? 'resume' : 'pause'}`, {})
@@ -123,6 +137,7 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
     }
   })
   const setupAction = (name: string) => run(name, async () => {
+    preempt()
     await persist()
     statusRevision.current++
     const value = await api<Status>(`/api/desktop/voice/${name}`, {})
@@ -140,6 +155,7 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
     if (!alive.current) return
     setSaved(value)
     setConfig(current => current ? { ...current, autoSpeak: value.autoSpeak ?? autoSpeak } : value)
+    window.dispatchEvent(new CustomEvent('pulse:auto-speak',{detail:autoSpeak}))
     if (!autoSpeak) stopPreview()
     statusRevision.current++
     const next = await api<Status>('/api/desktop/voice/speech-settings', {})
@@ -200,26 +216,53 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
       return
     }
     const audio = preview.current = new Audio(`data:${result.mime};base64,${result.audio}`)
-    if (config?.speakerId) {
-      const routed = audio as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }
-      if (!routed.setSinkId) throw new Error('当前环境不支持指定扬声器，请选择系统默认。')
-      await routed.setSinkId(config.speakerId)
-      if (!alive.current || preview.current !== audio || previewRevision.current !== revision) return
-    }
     await audio.play()
     if (alive.current) setNotice('正在试听音色')
   })
 
+  if (!active) return null
   if (!canManage) return <Alert type="info" title="请在本机设置语音助手。" />
   if (!config) return <div className="voice-settings"><Alert type={error ? 'error' : 'info'} title={error || '正在读取语音设置…'} />{error && <Button onClick={() => void load()}>重新加载</Button>}</div>
   const savedAction = (text: string) => dirty ? `保存并${text}` : text
   const operationDisabled = Boolean(busy)
+  const metrics=[...(status?.diagnostics??[]).map(m=>({...m,metric:'唤醒 · '+m.metric})),...voiceMetrics.snapshot()]
+  const backendLabel=(kind:Kind)=>config[kind].backend==='local'?'本机':config[kind].model?'外部服务':'未配置'
+  const missing=(['asr','tts'] as const).filter(k=>!status?.localSpeech?.[k].ready)
+  const downloadMB=(missing.includes('asr')?163:0)+(missing.includes('tts')?350:0)+(wakeSetup&&!status?.modelsReady?73:0)
+  const setupLocal=()=>run('local-setup',async()=>{
+    if(!await dialogs.confirm('切换到本地识别与播报'+(downloadMB?'并下载约 '+downloadMB+' MB 的模型':'，使用已安装的模型')+'？不会自动开启名字唤醒。'))return
+    for(const kind of ['asr','tts'] as const){
+      const result=await api<Status>('/api/desktop/voice/install-'+kind,{})
+      if(!alive.current)return
+      if(result.connection){
+        setConfig(c=>c?{...c,[kind]:result.connection!}:c)
+        setSaved(c=>c?{...c,[kind]:result.connection!}:c)
+      }
+      setStatus(result)
+    }
+    if(wakeSetup&&!status?.modelsReady)setStatus(await api<Status>('/api/desktop/voice/models',{}))
+    setNotice('已提交本地模型准备请求，可在模型配置中查看进度。')
+  })
+  const enabledState=!config.enabled?'已关闭':!desktop?'前台语音':status?.paused?'已暂停':
+    status?.running?'运行中':!status?'未连接':!config.wakeEnabled?'按住说话':'等待设置'
+  const canTalk=Boolean(saved?.asr.model && (!desktop || saved?.asr.backend!=='local'||status?.localSpeech?.asr.ready))
+  const probeProviders=()=>run('providers',async()=>{
+    const result=await api<{id:string;name:string;baseURL:string}[]>('/api/voice/providers')
+    setProviders(result)
+    if(!result.length)setNotice('没有保存密钥的兼容服务商。')
+  })
+  const preempt=()=>window.dispatchEvent(new Event('pulse:voice-preempt'))
   const wakeSettingsSupported = saved?.wakeEnabled !== undefined && status?.wakeEnabled !== undefined
   return <div className="voice-settings">
-    <Card className="settings-card" variant="outlined">
-      <div className="voice-overview"><div><h2 id="voice-enabled-label">启用语音助手</h2><p>开启后配置模型与语音服务，默认仅按住说话，不持续占用麦克风。</p></div><Switch aria-labelledby="voice-enabled-label" checked={config.enabled} loading={busy === 'toggle'} disabled={operationDisabled} onChange={enabled => void toggleEnabled(enabled)}/></div>
-      <div className="voice-status" role="status"><Tag>{saved?.enabled ? status?.paused ? '已暂停' : status?.running ? '已开启' : '等待启动' : '已关闭'}</Tag><span>{!config.enabled ? '语音助手已关闭' : desktop ? status?.status ?? '正在连接桌面后台…' : '当前是网页端，可配置服务；唤醒和声纹录入请在桌面客户端完成。'}</span></div>
-      {config.enabled && <p className="voice-hint">运行开关立即生效；标签页内的配置修改需保存。聊天中按住说话，松开释放麦克风；只有单独开启后台名字唤醒后，关闭窗口仍会持续收听。</p>}
+    <Card data-setting={!config.enabled ? destination?.target : undefined} className="settings-card" variant="outlined">
+      <div className="voice-overview"><span className="sc-mark"><Icon name="microphone" size={22}/></span><div><h2 id="voice-enabled-label">启用语音助手</h2><p>开启后配置模型与语音服务，默认仅按住说话，不持续占用麦克风。</p></div><Switch aria-labelledby="voice-enabled-label" checked={config.enabled} loading={busy === 'toggle'} disabled={operationDisabled} onChange={enabled => void toggleEnabled(enabled)}/></div>
+      <div className="voice-status" role="status"><Tag>{error ? '异常' : enabledState}</Tag><span>{!config.enabled ? '语音助手已关闭' : desktop ? status?.status ?? '正在连接桌面后台…' : '当前是网页端，可配置服务；唤醒和声纹录入请在桌面客户端完成。'}</span></div>
+      <p className="voice-hint">麦克风 · {!desktop ? '网页端无法读取桌面状态' : !status ? '状态未知' : status.paused ? '已暂停' : !status.running ? '后台未收听' : status.lastAudioAt && Date.now()-status.lastAudioAt < 5000 ? '正在接收音频' : '暂无音频'}。仅开启后台名字唤醒后，关闭窗口仍会持续收听。</p>
+      {config.enabled && <div className="voice-actions voice-primary">
+        {(desktop || !window.matchMedia?.('(max-width: 767px)')?.matches) && <Button type="primary" className="voice-call-button" disabled={!canTalk||operationDisabled||Boolean(status?.enrollment||status?.checkingVoice)} onClick={()=>{stopPreview();startVoiceCall()}}>开始语音对话</Button>}
+        <span>识别 · {backendLabel('asr')}　播报 · {backendLabel('tts')}</span>
+        {desktop && config.wakeEnabled && <Button type="text" disabled={operationDisabled} onClick={()=>void runtimeAction(status?.paused?'resume':'pause')}>{status?.paused?'继续监听':'暂停监听'}</Button>}
+      </div>}
       {!config.enabled && dirty && <p className="voice-hint">有未保存的配置，重新开启后可继续编辑。</p>}
       {config.enabled && desktop && <div className="voice-runtime-controls" role="group" aria-label="语音运行设置">
         <div className="voice-runtime-control"><span id="voice-listening-label">后台名字唤醒</span><Switch aria-labelledby="voice-listening-label" checked={!wakeSettingsSupported ? Boolean(status?.running && !status.paused) : config.wakeEnabled === true} loading={['wake', 'pause', 'resume'].includes(busy)} disabled={operationDisabled || !status} onChange={enabled => void (!wakeSettingsSupported ? runtimeAction(enabled ? 'resume' : 'pause') : toggleWake(enabled))}/><small>{!wakeSettingsSupported ? '当前旧版桌面或后台可临时暂停收听；重启开发版后支持保存选择。' : '默认关闭；开启后持续使用麦克风，系统会显示使用提示。选择会保存，重启后仍生效。'}</small></div>
@@ -228,15 +271,34 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
     </Card>
     {error && <Alert type="error" showIcon title={error} role="alert" />}
     {notice && <Alert type="success" showIcon title={notice} role="status" />}
-    {config.enabled && <Tabs className="voice-tabs" aria-label="语音助手设置" activeKey={activeTab} onChange={setActiveTab} animated={false} destroyOnHidden items={[
+    {config.enabled && <>
+    {desktop && status?.voiceSession && (!canTalk || missing.length>0 || config.asr.backend!=='local' || config.tts.backend!=='local') && <SettingsSection title="首次使用">
+      <SettingsDisclosure label="准备本地语音" caption={downloadMB?'约 '+downloadMB+' MB':'已安装'} expanded={!saved?.asr.model}>
+        <p className="voice-hint">在本机识别与合成。按住说话和主动通话无需录入声纹。{status.freeBytes?'磁盘可用 '+(status.freeBytes/1024**3).toFixed(1)+' GB。':''}</p>
+        <SettingsRow label="同时准备名字唤醒与声纹"><Switch checked={wakeSetup} onChange={selectWake}/></SettingsRow>
+        <div className="voice-actions"><Button disabled={operationDisabled || dirty || status.localSpeech?.asr.installing || status.localSpeech?.tts.installing || Boolean(downloadMB && status.freeBytes && status.freeBytes<downloadMB*4*1024**2)} onClick={()=>void setupLocal()}>一键准备本地语音</Button>
+        <Button type="text" onClick={()=>setActiveTab('models')}>连接已有服务</Button></div>
+        {dirty && <small>请先保存当前修改。</small>}
+        {Boolean(downloadMB && status.freeBytes && status.freeBytes<downloadMB*4*1024**2) && <p>解压和安装空间不足，请先清理磁盘。</p>}
+      </SettingsDisclosure>
+    </SettingsSection>}
+    <SettingsSection title="语音交互">
+      <SettingsRow label="允许语音打断" description="开口时降低音量，确认发言后停止播报。"><Switch aria-label="允许语音打断" disabled={operationDisabled} checked={config.bargeIn!==false} onChange={bargeIn=>patch({bargeIn})}/></SettingsRow>
+      <SettingsRow label="播报内容"><Select aria-label="播报内容" disabled={operationDisabled} value={config.speechMode??'brief'} options={[{value:'brief',label:'简洁模式'},{value:'full',label:'完整朗读'}]} onChange={speechMode=>patch({speechMode})}/></SettingsRow>
+      <SettingsDisclosure label="自定义识别词汇" caption={(config.vocabulary?.length??0)+' 个'}>
+        <p className="voice-hint">输入英文产品名或项目名，按回车添加。仅校正独立单词的大小写，保留命令、路径和数字。</p>
+        <Select mode="tags" style={{width:'100%'}} aria-label="自定义识别词汇" value={config.vocabulary??[]} onChange={(vocabulary:string[])=>patch({vocabulary:vocabulary.filter(v=>/^[A-Za-z]{2,48}$/.test(v)).slice(0,128)})}/>
+      </SettingsDisclosure>
+    </SettingsSection>
+    <Tabs className="voice-tabs" aria-label="语音助手设置" activeKey={activeTab} onChange={setActiveTab} animated={false} destroyOnHidden items={[
       { key: 'models', label: '模型配置', children: <div className="voice-tab-content">
-    <Card className="settings-card" variant="outlined" title="唤醒与声纹模型">
+    <Card className="settings-card" variant="outlined">
       <div className="voice-setup-row"><div><strong>唤醒与声纹模型 <Tag>{status?.modelsReady ? '已就绪' : '未准备'}</Tag></strong><p>约 73 MB，仅包含唤醒、声纹和语音活动检测，不含语音识别或语音合成模型。可直接下载，无需先填写其他配置。</p></div><Button loading={busy === 'models'} disabled={operationDisabled || !desktop} type={status?.modelsReady ? 'default' : 'primary'} onClick={() => void runtimeAction('models')}>{status?.modelsReady ? '校验本地模型' : '下载唤醒与声纹模型'}</Button></div>
     </Card>
-    <Card className="settings-card" variant="outlined" title="语音识别与播报">
+    <Card data-setting="voice-service" className="settings-card" variant="outlined" title="语音识别与播报">
       <p className="voice-hint">可以一键安装免费本地识别与播报模型，也可以连接已有的语音服务。首次安装需要联网，安装后可离线使用。</p>
       <div className="voice-services">{(['asr', 'tts'] as const).map(kind => <section className="voice-service" key={kind} aria-label={kind === 'asr' ? '语音识别服务' : '语音播报服务'}>
-        <h3>{kind === 'asr' ? '语音识别' : '语音播报'}</h3>
+        <SettingsDisclosure label={kind === 'asr' ? '语音识别' : '语音播报'} caption={config[kind].backend === 'local' ? status?.localSpeech?.[kind].ready ? '本地已就绪' : '本地待安装' : config[kind].baseURL && config[kind].model ? '已配置' : '待配置'}>
         <div className="voice-local-install">
           <div className="voice-setup-row"><div><strong>{kind === 'asr' ? 'SenseVoice Small · 语音识别' : 'Kokoro · 中文与英文播报'}<Tag>{status?.localSpeech?.[kind].installing ? '安装中' : status?.localSpeech?.[kind].upgradeAvailable ? kind === 'asr' ? 'Whisper Base · 可升级' : '紧凑版 · 可升级' : status?.localSpeech?.[kind].ready ? '已安装' : '未安装'}</Tag></strong><p>{kind === 'asr' ? '约 163 MB，支持中文、英文、粤语、日语和韩语。默认按中文识别并输出简体。' : '约 350 MB，标准音质，提供多种中文和英文音色。'}本地运行无需 API Key。</p></div><Button type={config[kind].backend === 'local' ? 'default' : 'primary'} loading={busy === `install-${kind}` || Boolean(status?.localSpeech?.[kind].installing)} disabled={operationDisabled || !desktop || !status?.localSpeech || status.localSpeech[kind].installing} onClick={() => void install(kind)}>{status?.localSpeech?.[kind].upgradeAvailable ? kind === 'asr' ? '升级中文识别' : '升级播报音质' : status?.localSpeech?.[kind].ready ? '使用本地模型' : status?.localSpeech?.[kind].error ? '重试安装' : kind === 'asr' ? '一键安装识别模型' : '一键安装播报模型'}</Button></div>
           {!desktop && <p className="voice-hint">请在桌面客户端安装本地模型。</p>}
@@ -248,14 +310,21 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
           {config[kind].backend !== 'local' && <>
 
           <label htmlFor={`voice-${kind}-url`}>服务地址<Input id={`voice-${kind}-url`} value={config[kind].baseURL} placeholder="http://127.0.0.1:8000/v1" onChange={event => connection(kind, { baseURL: event.target.value })}/></label>
-          <label htmlFor={`voice-${kind}-key`}>API Key<Input.Password id={`voice-${kind}-key`} autoComplete="off" value={keys[`${kind}Key`] ?? ''} placeholder={keys[`${kind}Key`] === null ? '保存后删除已存密钥' : config[kind].credentialRef ? '已保存；留空保留' : '本地服务可留空'} onChange={event => { setKeys(current => ({ ...current, [`${kind}Key`]: event.target.value })); setNotice('') }}/></label>
+          <div className="voice-actions"><Button type="link" onClick={()=>void probeProviders()}>复用服务商密钥</Button>
+          {(providers.length>0||config[kind].providerId)&&<Select aria-label="服务商密钥来源" allowClear placeholder="独立密钥" value={config[kind].providerId??null} options={providers.map(p=>({value:p.id,label:p.name}))} onChange={(id:string)=>{
+            const profile=providers.find(p=>p.id===id)
+            const {providerId,...other}=config[kind]
+            setConfig({...config,[kind]:profile?{...other,providerId:profile.id,baseURL:profile.baseURL}:other})
+            setKeys(current=>{const copy={...current};delete copy[`${kind}Key`];return copy})
+          }}/>}</div>
+          <label htmlFor={`voice-${kind}-key`}>API Key<Input.Password id={`voice-${kind}-key`} disabled={Boolean(config[kind].providerId)} autoComplete="off" value={keys[`${kind}Key`] ?? ''} placeholder={keys[`${kind}Key`] === null ? '保存后删除已存密钥' : config[kind].credentialRef ? '已保存；留空保留' : '本地服务可留空'} onChange={event => { setKeys(current => ({ ...current, [`${kind}Key`]: event.target.value })); setNotice('') }}/></label>
           {config[kind].credentialRef && <Button type="link" danger={keys[`${kind}Key`] !== null} onClick={() => setKeys(current => ({ ...current, [`${kind}Key`]: current[`${kind}Key`] === null ? undefined : null }))}>{keys[`${kind}Key`] === null ? '撤销删除密钥' : '删除已保存的 Key'}</Button>}
           <label htmlFor={`voice-${kind}-model`}>模型<AutoComplete disabled={operationDisabled} id={`voice-${kind}-model`} value={config[kind].model} options={(models[kind] ?? []).map(value => ({ value }))} placeholder={kind === 'asr' ? '例如 whisper-1' : '例如 kokoro'} onChange={model => connection(kind, { model })}/></label>
           </>}
           <div className="voice-actions"><Button loading={busy === kind} disabled={operationDisabled || Boolean(status?.localSpeech?.[kind].installing) || config[kind].backend === 'local' && !status?.localSpeech?.[kind].ready} onClick={() => void test(kind)}>{savedAction('测试连接')}</Button></div>
           {kind === 'tts' && <><label htmlFor="voice-tone">回复音色{config.tts.backend === 'local' ? <Select id="voice-tone" disabled={operationDisabled || Boolean(status?.localSpeech?.tts.installing)} value={config.tts.voice ?? '45'} options={(status?.localSpeech?.voices ?? []).map(voice => ({ value: voice.id, label: voice.name }))} onChange={voice => connection('tts', { voice })}/> : <Input id="voice-tone" value={config.tts.voice ?? ''} placeholder="例如 af_heart" onChange={event => connection('tts', { voice: event.target.value })}/>}</label><div className="voice-actions"><Button loading={busy === 'preview'} disabled={operationDisabled || Boolean(status?.localSpeech?.tts.installing) || config.tts.backend === 'local' && !status?.localSpeech?.tts.ready || !config.tts.model.trim() || !config.tts.voice?.trim()} onClick={() => void listen()}>{savedAction('试听音色')}</Button></div></>}
         </fieldset>
-      </section>)}</div>
+      </SettingsDisclosure>      </section>)}</div>
     </Card>
     <Card className="settings-card" variant="outlined"><Collapse ghost items={[
       { key: 'parameters', label: '模型参数', children: <fieldset disabled={operationDisabled} className="voice-fields voice-advanced">
@@ -267,7 +336,7 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
       </div> },
       { key: 'wake', label: '唤醒与声纹', children: <div className="voice-tab-content">
         {desktop && status && !status.modelsReady && <Alert type="info" showIcon title="请先下载唤醒与声纹模型，再启动后台并录入声纹。" action={<Button onClick={() => setActiveTab('models')}>前往模型配置</Button>}/>}
-    <Card className="settings-card" variant="outlined" title="唤醒设置">
+    <Card data-setting="voice-wake" className="settings-card" variant="outlined" title="唤醒设置">
       <fieldset disabled={operationDisabled} className="voice-fields">
         <label htmlFor="voice-name">助手名字<Input id="voice-name" aria-label="助手名字" value={config.name} maxLength={30} onChange={event => patch({ name: event.target.value })}/><small>叫出这个名字后开始对话，支持中文和英文。</small></label>
         <label htmlFor="voice-microphone">麦克风<Select disabled={operationDisabled} id="voice-microphone" value={config.microphoneId} options={[{ value: '', label: '系统默认' }, ...(status?.devices ?? []).map(device => ({ value: device.id, label: device.label || '未命名麦克风' }))]} onChange={microphoneId => patch({ microphoneId })}/></label>
@@ -281,10 +350,16 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
         <p className="voice-hint">累计收到 {((status.samplesReceived ?? 0) / 16000).toFixed(1)} 秒音频，最近输入峰值 {(status.capturePeak ?? 0).toFixed(4)}，最高峰值 {(status.maxAudioPeak ?? 0).toFixed(4)}。说出助手名字时应看到输入强度变化。</p>
       </div>}
     </Card>
-    <Card className="settings-card" variant="outlined" title="主人声纹">
+    <Card data-setting="voice-print" className="settings-card" variant="outlined" title="主人声纹">
+      {status?.enrollment && <div className="voice-enrollment" role="status">
+        <strong>第 {status.enrollment.count+1} 次，共 3 次</strong>
+        <p>{['你好 Pulse，帮我看看今天有哪些任务。','我想了解一下最近的项目进度。','请把今天的工作安排告诉我。'][status.enrollment.count]}</p>
+        <Progress percent={Math.round(status.enrollment.count/3*100)} showInfo={false}/>{status.enrollment.issue&&<p>{status.enrollment.issue}</p>}
+      </div>}
+      {(status?.enrollment||status?.checkingVoice)&&<Button onClick={()=>void runtimeAction('cancel-test')}>取消录音</Button>}
       {!status?.running && <div className="voice-start"><p className="voice-hint">如后台尚未运行，准备模型后可在这里启动；启动时会申请麦克风权限。</p><Button type="primary" loading={busy === 'resume'} disabled={operationDisabled || !desktop || !status?.modelsReady} onClick={() => void start()}>{dirty ? '保存并启动助手' : '启动语音后台'}</Button></div>}
       <div className="voice-setup-row"><div><strong>主人声纹 <Tag>{status?.enrolled ? '已录入' : '未录入'}</Tag></strong><p>{!desktop ? '请在桌面客户端录入。' : !status?.running ? '启动语音后台后，可录入声纹。录入前不会提交语音指令。' : '点击录入后连续说话至少两秒，再停顿。录入成功后，叫出助手名字即可测试唤醒。'}</p></div><div className="voice-actions"><Button loading={busy === 'enroll'} disabled={operationDisabled || !desktop || !status?.running} onClick={() => void setupAction('enroll')}>{savedAction(status?.enrolled ? '重新录入' : '录入声纹')}</Button>{status?.enrolled && <Button danger disabled={operationDisabled} onClick={() => void run('forget', async () => { if (await dialogs.confirm('删除主人声纹？删除后需要重新录入才能使用语音对话。')) { statusRevision.current++; setStatus(await api<Status>('/api/desktop/voice/forget', {})) } })}>删除声纹</Button>}</div></div>
-      <div className="voice-actions"><Button disabled={operationDisabled || !desktop || !status?.running} onClick={() => void setupAction('record-test')}>{savedAction('录音测试')}</Button><span className="voice-hint">录音 5 秒后显示转写结果，不发送聊天。</span></div>
+      <div className="voice-actions">{status?.voiceSession && status.enrolled && <Button disabled={!status.running||operationDisabled} onClick={()=>void setupAction('verify')}>测试声纹</Button>}<Button disabled={operationDisabled || !desktop || !status?.running} onClick={() => void setupAction('record-test')}>{savedAction('录音测试')}</Button><span className="voice-hint">录音 5 秒后显示转写结果，不发送聊天。</span></div>
     </Card>
     <Card className="settings-card" variant="outlined"><Collapse ghost items={[{ key: 'advanced', label: '高级设置', children: <fieldset disabled={operationDisabled} className="voice-fields voice-advanced">
       <label htmlFor="voice-followup">连续追问时间（秒）<InputNumber id="voice-followup" min={5} max={120} value={config.followupSeconds} onChange={value => { if (value !== null) patch({ followupSeconds: value }) }}/></label>
@@ -292,7 +367,23 @@ export function VoiceSettings({ transport, canManage, onDirtyChange }: { transpo
       <label htmlFor="voice-wake-threshold">唤醒阈值<InputNumber id="voice-wake-threshold" min={0.05} max={0.95} step={0.05} value={config.wakeThreshold} onChange={value => { if (value !== null) patch({ wakeThreshold: value }) }}/></label>
     </fieldset> }]} /></Card>
       </div> },
-    ]} />}
-    {config.enabled && <footer className="settings-actions voice-footer"><span>{dirty ? '有未保存的修改' : '设置已保存'}</span><Button disabled={!dirty || operationDisabled} onClick={() => { setConfig(saved); setKeys({}); setError(''); setNotice('') }}>取消修改</Button><Button type="primary" disabled={!dirty || operationDisabled} loading={busy === 'save'} onClick={() => void run('save', persist)}>保存语音设置</Button></footer>}
+    ]} />
+    <SettingsSection title="安全与隐私">
+      <SettingsRow label="音频处理方式" description={(config.asr.backend==='local'?'语音在本机识别。':'录音将发送至所选识别服务。')+(config.tts.backend==='local'?'在本机合成。':'播报文字将发送至合成服务。')+'外部服务可能计费。聊天文字仍由当前聊天模型处理。'}><span>{backendLabel('asr')} / {backendLabel('tts')}</span></SettingsRow>
+      <SettingsDisclosure label="语音诊断" caption={enabledState}>
+        <SettingsRow label="麦克风">{!desktop?'使用浏览器权限':status?.running && status.lastAudioAt && Date.now()-status.lastAudioAt<5000?'正在接收音频':'暂无采集'}</SettingsRow>
+        <SettingsRow label="主人声纹">{status?.enrolled?'已录入':'未录入'}</SettingsRow>
+        <SettingsRow label="播报设备">{status?.outputState?.state==='ready'?'可用':status?.outputState?.state==='unavailable'?'不可用':'等待检测'}</SettingsRow>
+        <SettingsRow label="聊天服务">{connected===undefined?'等待连接状态':connected?'已连接':'连接中断'}</SettingsRow>
+        <SettingsRow label="语音识别">{backendLabel('asr')} · {config.asr.model||'未选择模型'}</SettingsRow>
+        <SettingsRow label="语音合成">{backendLabel('tts')} · {config.tts.model||'未选择模型'}</SettingsRow>
+        {saved && <VoiceProbe transport={transport} config={saved} disabled={operationDisabled||dirty||!canTalk||Boolean(status?.checkingVoice||status?.enrollment)}/>}
+        {dirty && <small>保存语音设置后可以测试。</small>}
+        <p className="voice-hint">耗时统计仅保存在内存中，不含录音、声纹和对话。通话数据来自当前页面。</p>
+        {metrics.length?<table className="voice-metrics"><thead><tr><th>阶段（毫秒）</th><th>最近</th><th>P50</th><th>P95</th></tr></thead><tbody>{metrics.map((m,i)=><tr key={i}><td>{m.metric}</td><td>{m.last}</td><td>{m.p50}</td><td>{m.p95}</td></tr>)}</tbody></table>:<small>完成一次语音交互后查看耗时。</small>}
+      </SettingsDisclosure>
+    </SettingsSection>
+    </>}
+    {config.enabled && dirty && <footer className="settings-actions voice-footer"><span>语音设置有未保存的修改</span><Button disabled={!dirty || operationDisabled} onClick={() => { setConfig(saved); setKeys({}); setError(''); setNotice('') }}>取消修改</Button><Button type="primary" disabled={!dirty || operationDisabled} loading={busy === 'save'} onClick={() => void run('save', persist)}>保存语音设置</Button></footer>}
   </div>
 }

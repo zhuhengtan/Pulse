@@ -1,3 +1,4 @@
+import { cleanRecoveryCounts, taskUsage } from './task-usage.js'
 import { open, readdir, realpath } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 
@@ -42,10 +43,44 @@ export async function inspectConversationRun(directory: string) {
   }
   const idle = [...new Map(events.filter(event => record(event).type === 'runtime.idle_blocked').map(event => [event.seq, event])).values()]
   const lanes = pairs(state.lanes), agents = pairs(state.agents), effects = pairs(state.effects)
+  const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+  const duration = (effect: Record<string, any>) => (Array.isArray(effect.attempts) ? effect.attempts : []).reduce((sum: number, attempt: any) => {
+    const start = number(attempt?.startedAt), end = number(attempt?.settledAt)
+    return start !== null && end !== null && end >= start ? sum + end - start : sum
+  }, 0)
+  const models = new Map(effects.filter(e => e.kind === 'llm').map(e => [e.id, e]))
+  const requests = [...new Map(events.filter(e => e?.type === 'effect.execution_metadata' && models.has(e.effectId)).map(e => [e.seq, e])).values()]
+    .flatMap(event => {
+      const data = record(event.data), effect = models.get(event.effectId)!
+      if (!Array.isArray(data.attempts)) return []
+      const key = String(effect.key)
+      return data.attempts.map((attempt: any) => ({
+        phase: key.startsWith('verify-') ? 'review' : key.startsWith('plan-') ? 'planning' : 'work',
+        model: typeof attempt?.modelId === 'string' && /^[a-zA-Z0-9._:/-]{1,160}$/.test(attempt.modelId) ? attempt.modelId : null,
+        apiMode: ['responses','chat-completions'].includes(data.apiMode) ? data.apiMode : null,
+        outputMode: ['text','json_schema','json_object','local'].includes(data.outputMode) ? data.outputMode : null,
+        attempt: number(attempt?.attemptNo), providerAttempts: number(data.providerAttempts),
+        latencyMs: number(attempt?.usage?.latencyMs),
+        inputTokens: number(attempt?.usage?.inputTokens), outputTokens: number(attempt?.usage?.outputTokens),
+      }))
+    })
+  const totals = (kind: string) => effects.filter(e => e.kind === kind)
+    .reduce((sum, e) => sum + duration(e), 0)
   return {
     execution: { status: outcome.status ?? null, errorCode: record(outcome.error).code ?? null, completedAt: outcome.completedAt ?? null },
     acceptance: { status: acceptance.status ?? null, blockers: (Array.isArray(acceptance.blockers) ? acceptance.blockers : []).map((value: any) => ({ stageId: value.stageId, code: value.code, recovery: value.recovery })) },
-    modelBudget: { used: budget.used ?? null, limit: budget.limit ?? null },
+    modelBudget: { used: number(budget.used), limit: number(budget.limit) },
+    modelDiagnostics: {
+      ...(Array.isArray(budget.usageRows) && Number.isInteger(budget.used) && budget.usageRows.every(r => r && typeof r === 'object')
+        ? { usage:taskUsage({timings:budget.timings,used:budget.used, usageRows:budget.usageRows,previousUsage:budget.previousUsage,recoveryDecisions:cleanRecoveryCounts(budget.recoveryDecisions),replanCount:typeof budget.replanCount === "number" ? budget.replanCount : undefined,verificationReuses:typeof budget.verificationReuses === "number" ? budget.verificationReuses : undefined}) } : {}),
+      requests: requests.slice(-64), omitted: Math.max(0, requests.length - 64),
+      failedEffects: [...models.values()].filter(e => e.outcome?.status === 'failed').length,
+      retries: requests.reduce((sum, r) => sum + Number((r.attempt ?? 0) > 1) + Math.max(0, (r.providerAttempts ?? 1) - 1), 0),
+      reported: number(budget.reportedUsage), inputTokens: number(budget.inputTokens), outputTokens: number(budget.outputTokens),
+      cachedInputTokens: number(budget.metrics?.cachedInputTokens?.total),
+      toolAttemptMs: totals('tool'), modelAttemptMs: totals('llm'),
+      reviewAttemptMs: [...models.values()].filter(e => String(e.key).startsWith('verify-')).reduce((sum,e) => sum + duration(e),0),
+    },
     agents: agents.map(agent => ({ id: agent.id, state: agent.state, rootLaneId: agent.rootLaneId })),
     lanes: lanes.map(lane => ({ id: lane.id, status: lane.status, resultRef: lane.resultRef ?? null, errorCode: record(record(lane.failure).error).code ?? null })),
     idleEvents: idle.map(event => ({ seq: event.seq, timestamp: event.timestamp, status: record(event.data ?? event.payload).status })),

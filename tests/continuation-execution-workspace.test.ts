@@ -63,6 +63,7 @@ it.each([[false, false], [true, false], [true, true]])('validates interrupted ar
       expect(resumedPlan).not.toContain('"content":"retained output"')
     } else {
       expect(reuse.reusableIds).toEqual([])
+      expect((await next.taskOutcome())?.status).toBe('accepted')
       expect(reuse.facts[0].result.content).toBe('retained output')
       expect(operations[0].tool).toBe('task.recall')
       expect(resumedPlan, JSON.stringify({ nextOutcome, operations, controller: await readFile(join(runDir(next.id), 'task-controller.json'), 'utf8') })).toContain('do not recreate or rerun their generators')

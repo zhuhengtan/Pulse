@@ -35,7 +35,7 @@ describe('primary model follow-ups', () => {
     await expect(classify()).resolves.toMatchObject({ action: 'respond' })
   })
 
-  it.each(['respond', 'steer', 'cancel'] as const)('lets the model choose %s while a tool is still running', async action => {
+  it.each(['respond', 'steer', 'cancel'] as const)('handles a %s suggestion without giving the model cancellation authority', async action => {
     let release!: () => void, aborted = false
     const run = vi.fn(async () => ({ text: JSON.stringify({ action, response: `model chose ${action}` }) }))
     const model = createFollowupModel({ assistant: false, context: async () => ({ originalGoal: 'keep working', evidence: 'tool running' }), run })
@@ -50,9 +50,13 @@ describe('primary model follow-ups', () => {
     const session = runtime.start(agentId); runtime.tick(); await until(() => Boolean(release))
     await session.submitHumanInput('latest-input', { text: '关于目前的工作，我补充一下', modelFirst: true }); runtime.tick()
     await until(() => runtime.state.humanInputs.get('latest-input')?.status !== 'pending')
-    expect(runtime.state.humanInputs.get('latest-input')).toMatchObject({ decision: action })
+    expect(runtime.state.humanInputs.get('latest-input')).toMatchObject({ decision: action === 'cancel' ? 'respond' : action })
     expect(run).toHaveBeenCalledTimes(1)
-    expect(runtime.state.events.some(event => (event.data as any)?.response === `model chose ${action}`)).toBe(true)
+    if (action === 'cancel') {
+      expect(aborted).toBe(false)
+      expect(runtime.state.events.some(event => String((event.data as any)?.response).includes('停止'))).toBe(true)
+      await session.cancel('USER_REQUESTED')
+    } else expect(runtime.state.events.some(event => (event.data as any)?.response === 'model chose '+action)).toBe(true)
     if (action === 'respond') { expect(aborted).toBe(false); expect(runtime.state.lanes.get(laneId)?.pendingHumanInputs).toBeUndefined() }
     if (action === 'steer') { expect(aborted).toBe(false); expect(runtime.state.lanes.get(laneId)?.pendingHumanInputs?.[0]?.id).toBe('latest-input') }
     if (action === 'cancel') { runtime.tick(); await until(() => aborted) }

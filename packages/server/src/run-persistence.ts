@@ -17,3 +17,22 @@ export async function runPersistence(directory: string, requested: 'json' | 'sql
   }
   return file
 }
+
+// A sealed, quiescent human wait has no in-flight tool to replay. JSON does
+// not have the event archive used by the other backends, so retain ALL events
+// when replacing its redundant mutation history with a native checkpoint.
+export async function checkpointLongWait(
+  runtime: import('@hunterzhu/pulse-runtime').PulseRuntime,
+  backend: RuntimePersistenceBackend,
+) {
+  if (backend.eventArchive || backend.resultStore || runtime.state.effects.size < 96) return false
+  let waiting = false
+  for (const effect of runtime.state.effects.values()) {
+    if (effect.outcome) continue
+    if (effect.kind !== 'human') return false
+    waiting = true
+  }
+  if (!waiting) return false
+  await runtime.checkpoint(backend, { compactEventsThrough: runtime.state.eventsCompactedThrough ?? 0 })
+  return true
+}

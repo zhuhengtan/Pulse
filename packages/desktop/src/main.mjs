@@ -1,3 +1,4 @@
+import { voiceOverlay } from './voice/overlay.mjs';
 import { desktopServiceFetch, desktopServiceTimeout, desktopServiceJson } from './service-http.mjs';
 import { developmentControl } from './development-control.mjs';
 import { loginStartupEnabled, setLoginStartup } from './login-startup.mjs';
@@ -14,7 +15,7 @@ import { controlUpdate } from './update-control.mjs';
 import { NativeBrowser } from './native-browser.mjs';
 import { DesktopInstallation } from './installation.mjs';
 import { deviceSessionPartition, restoreDeviceCookie, saveDeviceCookie } from './device-session.mjs';
-import { app, BrowserWindow, ipcMain, protocol, net, Menu, dialog, shell, session as electronSession, Tray, nativeImage, Notification, powerMonitor } from 'electron';
+import { app, BrowserWindow, screen, ipcMain, protocol, net, Menu, dialog, shell, session as electronSession, Tray, nativeImage, Notification, powerMonitor } from 'electron';
 import { spawn } from 'node:child_process';
 import { readFile, mkdir, open, rm, writeFile, rename } from 'node:fs/promises';
 import { join, resolve, dirname, extname } from 'node:path';
@@ -42,7 +43,7 @@ else {
     const send = (channel, value) => { if (window && !window.isDestroyed())
         window.webContents.send(channel, value); };
     const browser = new NativeBrowser({ window: () => window, notify: value => send('pulse:native-browser', value), protectedUrls: () => [pageUrl, ...(base ? [base] : []), 'http://127.0.0.1:7332'] });
-    let browserHost, browserRetry, tray, voice, notifications, questionWindows, trayBusy = false, lastTraySignature = '';
+    let browserHost, browserRetry, tray, voice, indicator, notifications, questionWindows, trayBusy = false, lastTraySignature = '';
     let showDesktop = () => {}, updateTray = () => {};
     let appMenuReady = false, appPendingSignature = '', activationReady = false;
     let diagnostics, diagnosticLog;
@@ -96,9 +97,9 @@ else {
         if (!base)
             throw new Error('PULSE_SERVICE_UNAVAILABLE');
         chatConnecting = new Promise((resolveChat, reject) => {
-            const socket = new WebSocket(base.replace('http:', 'ws:') + '/api/chat/socket', { headers: { Origin: base, Cookie: cookie } });
+            const socket = new WebSocket(base.replace('http:', 'ws:') + '/api/chat/socket', { headers: { Origin: base, Cookie: cookie, 'X-Pulse-Voice-Host':'1' } });
             chat = socket;
-            socket.once('open', () => { send('pulse:connection', true); for (const sub of subscriptions.values())
+            socket.once('open', () => { if(voice)voice.eventsConnected=true;send('pulse:connection', true); for (const sub of subscriptions.values())
                 if (sub.kind === 'chat')
                     socket.send(JSON.stringify({ type: 'subscribe', runId: sub.runId, after: sub.after })); resolveChat(socket); });
             socket.on('message', raw => {
@@ -107,6 +108,20 @@ else {
                     frame = JSON.parse(raw.toString());
                 }
                 catch {
+                    return;
+                }
+                if (frame.type === 'voice-infer' && socket === chat && voice && typeof frame.id === 'string' && ['asr','tts','lease-start','lease-end'].includes(frame.kind) && typeof frame.input==='string') {
+                    const reply=body=>{ if(socket===chat && socket.readyState===WebSocket.OPEN)socket.send(JSON.stringify({type:'voice-result',id:frame.id,body})); };
+                    if(frame.kind.startsWith('lease-')){
+                        if(!/^browser-[a-z0-9-]{8,100}$/i.test(frame.input))return;
+                        void voice.action(frame.kind==='lease-start'?'dictation-start':'dictation-end',{id:frame.input})
+                            .then(reply,e=>reply({error:e.message==='VOICE_DICTATION_BUSY'?e.message:'VOICE_LOCAL_UNAVAILABLE'}));
+                        return;
+                    }
+                    const asr=frame.kind==='asr';
+                    void voice.localRequest(asr?'/api/voice/transcribe':'/api/voice/speech',
+                      {method:'POST',body:JSON.stringify(asr?{audio:frame.input}:{text:frame.input})})
+                      .then(reply, e=>reply({error:e.message==='VOICE_LOCAL_MODEL_NOT_INSTALLED'?e.message:'VOICE_LOCAL_UNAVAILABLE'}));
                     return;
                 }
                 if (frame.type === 'response') {
@@ -123,11 +138,13 @@ else {
                             sub.after = frame.event.seq ?? 0;
                             send('pulse:event', { id, event: frame.event });
                         }
-                if (frame.type === 'changed')
+                if (frame.type === 'changed') {
                     send('pulse:changed', frame.revision);
+                    voice?.onChange();
+                }
             });
             socket.on('error', reject);
-            socket.on('close', () => { send('pulse:connection', false); chatConnecting = undefined; for (const p of pendingChat.values()) {
+            socket.on('close', () => { if(voice)voice.eventsConnected=false;send('pulse:connection', false); chatConnecting = undefined; for (const p of pendingChat.values()) {
                 clearTimeout(p.timer);
                 p.reject(new Error('CHAT_DISCONNECTED'));
             } pendingChat.clear(); reject(new Error('CHAT_DISCONNECTED')); clearTimeout(retry); if (!app.isQuitting)
@@ -212,14 +229,16 @@ else {
         if (!installation.state.version) await installation.prepare();
         const entry = installation.source ? resolve(dirname(installation.entry), '../../pulse-server/dist/updates/reader.js') : fileURLToPath(new URL('../../server/dist/updates/reader.js', import.meta.url));
         if (reader?.connected && readerRuntime === entry) return;
-        if (reader?.connected) reader.disconnect(); reader?.kill('SIGTERM');
+        const retired = reader;
+        reader = undefined;
+        if (retired?.connected) retired.disconnect(); retired?.kill('SIGTERM');
         for (const item of pendingReads.values()) { clearTimeout(item.timer); item.reject(new Error('READER_RECONNECTING')); } pendingReads.clear();
         const web = app.isPackaged ? join(process.resourcesPath, 'web') : fileURLToPath(new URL('../../web/dist', import.meta.url));
         readerRuntime = entry;
-        reader = spawn(installation.node, [entry, directory, installation.root, web], { windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
-        reader.on('message', value => { const item = pendingReads.get(value.id); if (item) { clearTimeout(item.timer); pendingReads.delete(value.id); item.resolve(value); } });
-        const failed = () => { for (const item of pendingReads.values()) { clearTimeout(item.timer); item.reject(new Error('READER_DISCONNECTED')); } pendingReads.clear(); };
-        reader.on('error', failed); reader.on('exit', failed);
+        const child = reader = spawn(installation.node, [entry, directory, installation.root, web], { windowsHide: true, stdio: ['ignore', 'ignore', 'inherit', 'ipc'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+        child.on('message', value => { if (reader !== child) return; const item = pendingReads.get(value.id); if (item) { clearTimeout(item.timer); pendingReads.delete(value.id); item.resolve(value); } });
+        const failed = () => { if (reader !== child) return; for (const item of pendingReads.values()) { clearTimeout(item.timer); item.reject(new Error('READER_DISCONNECTED')); } pendingReads.clear(); };
+        child.on('error', failed); child.on('exit', failed);
     }
     function setupSnapshot() { return { ...installation.snapshot(), dataDirectory: directory, service: { ...backendInfo, connected: Boolean(base) && !serviceVersionBlocked, error: serviceError } }; }
     async function prepareDesktop(full = false) {
@@ -375,7 +394,7 @@ else {
                 response = new Response(html, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
             }
             const headers = new Headers(response.headers);
-            headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'");
+            headers.set('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; frame-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'");
             return new Response(response.body, { status: response.status, headers });
         });
         ipcMain.on('pulse:titlebar-theme', (event, dark) => { trusted(event); if (process.platform === 'win32' && typeof dark === 'boolean') window?.setTitleBarOverlay(windowChrome('win32', dark).titleBarOverlay); });
@@ -386,8 +405,10 @@ else {
                 throw new Error('API_REQUEST_INVALID');
             if (installation.runtimePolicy === 'bundled' && path.startsWith('/api/updates/') && init.method === 'POST') return { status: 409, body: { error: 'PREVIEW_RUNTIME_PINNED', message: '预览版使用包内构建，请安装新的预览包以更新。' } };
             if (path === '/api/updates' || /^\/api\/updates\/(check|download|apply|rollback|settings)$/.test(path)) {
-                try { const response = await http(path, init); if (response.status < 500 && response.status !== 404) return { status: response.status, body: await response.json() }; } catch {}
-                return controlUpdate(installation, app.getVersion(), Number(process.versions.chrome.split('.')[0]), path, init);
+                const markPreview = result => installation.runtimePolicy === 'bundled' && result.status === 200
+                    ? { ...result, body: { ...result.body, previewPinned: true } } : result;
+                try { const response = await http(path, init); if (response.status < 500 && response.status !== 404) return markPreview({ status: response.status, body: await response.json() }); } catch {}
+                return markPreview(await controlUpdate(installation, app.getVersion(), Number(process.versions.chrome.split('.')[0]), path, init));
             }
             if (path === '/api/desktop/diagnostics' && (init.method ?? 'GET') === 'GET') return { status: 200, body: diagnostics?.readLocalDiagnostics(diagnosticDirectory()) ?? { directory: diagnosticDirectory(), text: '当前运行包未提供诊断组件，请更新后重试。' } };
             if (path === '/api/desktop/setup' && (init.method ?? 'GET') === 'GET') return { status: 200, body: setupSnapshot() };
@@ -540,9 +561,9 @@ else {
             window.webContents.on('before-input-event', (event, input) => { if (input.type === 'keyDown' && input.key?.toLowerCase() === 'q' && (process.platform === 'darwin' ? input.meta : input.control)) { event.preventDefault(); if (tray) { browser.hideAll(); window.hide(); } else quitDesktop(); } });
             window.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:\/\//.test(url))
                 void shell.openExternal(url); return { action: 'deny' }; });
-            window.webContents.on('did-start-loading', () => { voice?.endDictation(); browser.hideAll(); });
-            window.webContents.on('render-process-gone', () => { voice?.endDictation(); browser.hideAll(); });
-            window.on('hide', () => voice?.endDictation());
+            window.webContents.on('did-start-loading', () => { voice?.releaseRendererCapture(); browser.hideAll(); });
+            window.webContents.on('render-process-gone', () => { voice?.releaseRendererCapture(); browser.hideAll(); });
+            window.on('hide', () => voice?.releaseRendererCapture());
             window.on('resize', () => { for (const group of browser.groups.values()) browser.applyLayout(group); });
             window.webContents.on('will-navigate', (event, url) => { if (!isDesktopPageUrl(url, pageUrl))
                 event.preventDefault(); });
@@ -558,7 +579,8 @@ else {
             if (window.isMinimized()) window.restore(); window.show(); window.focus();
         };
         const json = async (path, init) => { if (voice) { const local = await voice.localRequest(path, init); if (local !== undefined) return local; } return desktopServiceJson(await http(path, init), path); };
-        voice = new VoiceController({ BrowserWindow, node: () => app.isPackaged ? join(process.resourcesPath, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node') : process.env.PULSE_VOICE_NODE ?? process.env.npm_node_execpath ?? installation.node, ipcMain, session: electronSession, root: join(app.getPath('userData'), 'voice'), request: json, changed: () => { lastTraySignature = ''; updateTray(); } });
+        voice = new VoiceController({ BrowserWindow, node: () => app.isPackaged ? join(process.resourcesPath, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node') : process.env.PULSE_VOICE_NODE ?? process.env.npm_node_execpath ?? installation.node, ipcMain, session: electronSession, root: join(app.getPath('userData'), 'voice'), request: json, changed: () => { lastTraySignature = ''; updateTray(); indicator?.update(); } });
+        indicator=voiceOverlay(BrowserWindow,screen,ipcMain,voice);
         const openFullNotice = item => showDesktop(`${item.surface === 'chat' ? '/chat' : '/work/' + encodeURIComponent(item.conversationId)}?notification=${encodeURIComponent(item.groupId ?? item.id)}&noticeRevision=${encodeURIComponent(item.revision ?? '')}`);
         // Bundle configuration permits buttons; the OS still decides their visibility.
         const plist = process.platform === 'darwin' ? await readFile(join(dirname(process.execPath), '../Info.plist'), 'utf8').catch(() => '') : '';
@@ -666,7 +688,7 @@ else {
         app.on('activate', activateMain);
         app.on('second-instance', activateMain);
         app.on('window-all-closed', () => { if (!tray) quitDesktop(); });
-        app.on('before-quit', event => { if (!exitRequested && tray && !tray.isDestroyed()) { event.preventDefault(); browser.hideAll(); window?.hide(); return; } clearInterval(serviceMonitor); app.isQuitting = true; voice?.close(); notifications?.close(); questionWindows?.close(); tray?.destroy(); clearTimeout(browserRetry); browserHost?.close(); browser.closeAll(); clearTimeout(retry); chat?.close(); for (const sub of subscriptions.values())
+        app.on('before-quit', event => { if (!exitRequested && tray && !tray.isDestroyed()) { event.preventDefault(); browser.hideAll(); window?.hide(); return; } clearInterval(serviceMonitor); app.isQuitting = true; indicator?.close();voice?.close(); notifications?.close(); questionWindows?.close(); tray?.destroy(); clearTimeout(browserRetry); browserHost?.close(); browser.closeAll(); clearTimeout(retry); chat?.close(); for (const sub of subscriptions.values())
             sub.controller.abort(); if (reader?.connected) reader.disconnect(); reader?.kill('SIGTERM'); });
     }).catch(error => { diagnosticLog?.record('desktop-startup-error', { name: error.name, message: error.message }); console.error('Pulse desktop startup failed:', error.message); quitDesktop(); });
 }

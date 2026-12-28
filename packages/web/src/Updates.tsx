@@ -1,109 +1,309 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Button, Drawer, Modal, Switch } from 'antd'
+import { Icon } from './Icon.js'
+import { PulseBrand } from './PulseBrand.js'
+import { ApiError, apiJson, jsonRequest, type PulseWebTransport } from './transport.js'
+import {
+  components, explain, fileSize, labels, phases, publicVersions, safeCode, summary, targets, versions,
+  type Component, type Release, type UpdateStatus,
+} from './update-view.js'
 import './updates.css'
-import { Button, Card, Switch, Tag } from 'antd'
-import { apiJson, jsonRequest, type PulseWebTransport } from './transport.js'
 
-export interface UpdateStatus {
-  frontend: string; frontendVersion?: string; enabled?: boolean; trusted?: boolean; autoDownload?: boolean;
-  running?: { backend: string; shell?: string }; active?: Record<string, { version: string }>;
-  previous?: Record<string, { version: string }>; staged?: Record<string, { version: string }>;
-  phase?: string; pending?: boolean; force?: boolean;
-  recovery?: Array<{ conversationId: string; runId: string; status: string; error?: string }>; error?: string; checkedAt?: string; blocked?: string[];
-  lastFailure?: { version: string; code: string; at: string };
-  serviceOffline?: boolean;
-  progress?: { received: number; total: number };
-  modules?: Array<{ name: string; title: string; version?: string }>;
-  environment?: { node: string; chromium?: number };
-  available?: Array<{ component: string; version: string; notes: string; downloadUrl: string; requires?: { backend?: string; shell?: string; chromium?: number } }>
-}
-const phases: Record<string, string> = { idle: '已就绪', checking: '检查中', downloading: '下载中', ready: '等待应用', waiting: '等待后台空闲', applying: '正在应用', failed: '更新未完成' }
-const reasons: Record<string, string> = { TASKS_OR_MESSAGES_ACTIVE: '任务或消息尚未处理完', DATA_REQUESTS_ACTIVE: '正在处理数据请求', TERMINAL_ACTIVE: '终端仍在运行', AUTOMATION_ACTIVE: '浏览器或自动化会话仍在使用', UPDATE_OTHER_DATA_CLIENTS: '其他 CLI 或服务正在使用数据', MANAGED_SERVICE_REQUIRED: '请从托管启动器重启一次后台', SHELL_REQUIRED: '需要更新桌面客户端', CHROMIUM_REQUIRED: '需要更新桌面客户端的浏览器内核', MANUAL_DATA_MIGRATION_REQUIRED: '需要手动维护升级' }
+export type { UpdateStatus } from './update-view.js'
+
+const when = (value: string) => new Date(value).toLocaleString('zh-CN', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+const inFlight = (s?: UpdateStatus) => ['checking','downloading','applying'].includes(s?.phase ?? '')
+const generation = () => document.querySelector<HTMLMetaElement>('meta[name="pulse-frontend"]')?.content
+const readStatus = (transport: PulseWebTransport) => apiJson<UpdateStatus>(transport, '/api/updates')
+
+// A read started before an action must never replace the action response.
 export function useUpdateStatus(transport: PulseWebTransport, enabled = true) {
-  const [status, setStatus] = useState<UpdateStatus>(), [error, setError] = useState('')
+  const [status, setStatus] = useState<UpdateStatus>()
+  const [error, setError] = useState('')
+  const [operation, setOperation] = useState('')
+  const [busy, setBusy] = useState(false)
+  const generationId = useRef(0), writing = useRef(false)
+  const refresh = useCallback(async () => {
+    if (writing.current) return
+    const id = ++generationId.current
+    try {
+      const value = await readStatus(transport)
+      if (id === generationId.current) { setStatus(value); setError('') }
+    } catch {
+      if (id === generationId.current) setError('UPDATE_STATUS_UNAVAILABLE')
+    }
+  }, [transport])
+  const fast = inFlight(status) || status?.pending
   useEffect(() => {
     if (!enabled) return
-    let active = true, busy = false
-    const refresh = async () => {
-      if (busy) return
-      busy = true
-      try { const value = await apiJson<UpdateStatus>(transport, '/api/updates'); if (active) { setStatus(value); setError('') } }
-      catch { if (active) setError('暂时无法读取更新状态，稍后将自动重试。') }
-      finally { busy = false }
+    void refresh()
+    return () => { generationId.current++ }
+  }, [enabled, refresh])
+  useEffect(() => {
+    if (!enabled || busy) return
+    let stopped = false
+    const poll = async () => {
+      await refresh()
+      if (!stopped) timer = setTimeout(poll, delay)
     }
-    void refresh(); const timer = setInterval(() => { void refresh() }, 5000)
-    return () => { active = false; clearInterval(timer) }
-  }, [transport, enabled])
-  return { status, setStatus, error, setError }
-}
-const newer = (candidate: string, current?: string) => current ? candidate.localeCompare(current, undefined, { numeric: true }) > 0 : false
-const overview = (status?: UpdateStatus) => [
-  { id: 'shell', title: 'Electron 桌面壳', version: status?.running?.shell, fallback: '未连接桌面壳', method: '下载安装包' },
-  { id: 'backend', title: '后台运行包', version: status?.running?.backend, fallback: '暂时无法读取', method: '空闲时应用，或立即安装并恢复任务' },
-  { id: 'frontend', title: 'Web / H5 界面', version: status?.frontendVersion, fallback: '随安装包提供（未声明版本）', method: '刷新页面生效' },
-]
-
-export function UpdateSettings({ transport, canManage }: { transport: PulseWebTransport; canManage: boolean }) {
-  const { status, setStatus, error, setError } = useUpdateStatus(transport)
-  const [busy, setBusy] = useState(false)
-  const currentPage = document.querySelector<HTMLMetaElement>('meta[name="pulse-frontend-version"]')?.content
-  const action = async (name: string, body?: unknown) => {
-    setBusy(true); setError('')
-    try { setStatus(await apiJson<UpdateStatus>(transport, '/api/updates/' + name, jsonRequest('POST', body))) }
-    catch { setError('操作未完成。请检查网络或等待当前更新结束后重试。') }
-    finally { setBusy(false) }
+    const delay = fast ? 1200 : 5000
+    let timer = setTimeout(poll, delay)
+    return () => { stopped = true; clearTimeout(timer) }
+  }, [enabled, busy, fast, refresh])
+  const action = async (name: string, body?: { autoDownload?: boolean; expectedRevision?: string; force?: boolean }) => {
+    if (writing.current) return
+    writing.current = true
+    const id = ++generationId.current
+    setBusy(true); setOperation('')
+    try {
+      if (body?.expectedRevision) {
+        const current = await readStatus(transport)
+        if (id !== generationId.current) return
+        setStatus(current)
+        if (current.plan?.revision !== body.expectedRevision || inFlight(current) || current.previewPinned ||
+            current.serviceOffline !== status?.serviceOffline || !current.plan.enabled || !current.plan.trusted)
+          throw new ApiError(409, 'UPDATE_TARGET_CHANGED')
+      }
+      const value = await apiJson<UpdateStatus>(transport, '/api/updates/' + name, jsonRequest('POST', body))
+      if (generationId.current === id) { setStatus(value); setError('') }
+    } catch (e) {
+      if (id === generationId.current) setOperation(e instanceof ApiError ? e.detail || 'UPDATE_FAILED' : 'UPDATE_FETCH_FAILED')
+    } finally {
+      writing.current = false
+      setBusy(false)
+    }
   }
-  const shell = status?.available?.find(item => item.component === 'shell')
-  const alert = error || status?.error
-  return <div className="component-versions">
-    <Card className="settings-card pulse-updates" title="软件更新与组件版本">
-      <p>桌面壳、后台运行包和 Web/H5 界面各自发布；版本查看、检查、下载和应用都在这一页完成。后台下载完成后可等待空闲应用，也可立即安装：当前任务会保存进度，更新后自动恢复。已打开的界面会提示刷新。</p>
-      {status?.serviceOffline && <p>后台未连接或尚未提供更新接口，当前显示恢复入口的基础版本和已保存的组件选择；安排的更新会在托管后台启动后应用。</p>}
-      {status?.checkedAt ? <p>发布信息检查时间：{new Date(status.checkedAt).toLocaleString()}</p> : <p>尚未取得发布信息，请先检查更新。</p>}
-      {alert && <p role="alert">{alert}</p>}
-      {!canManage ? <>
-        <dl><dt>后台版本</dt><dd>{status?.running?.backend ?? '—'}</dd><dt>前端版本</dt><dd>{status?.frontendVersion ?? '随安装包提供'}</dd>{status?.running?.shell && <><dt>桌面壳版本</dt><dd>{status.running.shell}</dd></>}</dl>
-        <p>完整组件版本和更新由本机管理员查看。</p>
-      </> : <>
-        {status?.phase && <Tag>{status.force && status.pending ? '正在保存任务并准备安装' : phases[status.phase] ?? status.phase}</Tag>}
-        <div className="component-version-list">{overview(status).map(row => {
-          const latest = status?.available?.find(item => item.component === row.id)
-          const staged = status?.staged?.[row.id]?.version, previous = status?.previous?.[row.id]?.version
-          return <article key={row.id} aria-label={row.title}>
-            <header><h3>{row.title}</h3>{latest && newer(latest.version, row.version) && <Tag color="blue">有新版本</Tag>}</header>
-            <dl>
-              <dt>当前版本</dt><dd>{row.version ?? row.fallback}</dd>
-              <dt>最新发布</dt><dd>{latest?.version ?? '尚未检查到发布版本'}</dd>
-              <dt>生效方式</dt><dd>{row.method}</dd>
-              {staged && <><dt>已下载版本</dt><dd>{staged}</dd></>}
-              {previous && <><dt>上一版本</dt><dd>{previous}</dd></>}
-              {row.id === 'frontend' && currentPage && row.version && currentPage !== row.version && <><dt>本页面版本</dt><dd>{currentPage}（刷新后使用当前版本）</dd></>}
-            </dl>
-            {latest?.requires && <p className="component-version-requirements">{[latest.requires.backend && `后台 ≥ ${latest.requires.backend}`, latest.requires.shell && `桌面壳 ≥ ${latest.requires.shell}`, latest.requires.chromium && `Chromium ≥ ${latest.requires.chromium}`].filter(Boolean).join('；')}</p>}
-          </article>
-        })}</div>
-        {status?.progress && <p role="status">下载进度：{Math.round(status.progress.received / status.progress.total * 100)}%</p>}
-        {status?.blocked?.map(reason => <p key={reason}>{reasons[reason] ?? '更新将在满足兼容条件且后台空闲后继续。'}</p>)}
-        {status?.recovery?.map(run => <p key={run.runId} role="status">{run.status === 'resumed' ? '更新前的任务已自动恢复' : run.status === 'finished' ? '更新前的任务已结束' : run.status === 'blocked' ? `任务恢复需要处理：${run.error ?? '请打开原会话查看'}` : '更新前的任务等待自动恢复'} · {run.conversationId}</p>)}
-        {status?.lastFailure && <p>上次应用未完成：{status.lastFailure.version}（{status.lastFailure.code}），已保留可用版本。</p>}
-        {status?.enabled === false && <p>开发或未托管环境不会自动更新。正式部署可使用 pulse update enable 接入。</p>}
-        {status?.trusted === false && <p>尚未配置发布公钥，当前版本将继续运行。</p>}
-        <label>自动下载并在后台空闲后应用 <Switch checked={status?.autoDownload ?? true} disabled={busy || !status} onChange={autoDownload => { void action('settings', { autoDownload }) }} /></label>
-        <div className="pulse-update-actions"><Button loading={busy} onClick={() => { void action('check') }}>检查更新</Button><Button disabled={busy || status?.pending || !status?.available?.some(item => item.component !== 'shell')} onClick={() => { void action('download') }}>下载更新</Button><Button disabled={busy || !status?.staged} onClick={() => { void action('apply') }}>空闲时应用</Button><Button disabled={busy || !status?.staged || status?.phase === 'applying'} onClick={() => { void action('apply', { force: true }) }}>立即安装并恢复任务</Button><Button disabled={busy || !status?.previous} onClick={() => { void action('rollback') }}>回退到上一版本</Button></div>
-        {shell && (!status?.running?.shell || shell.version.localeCompare(status.running.shell, undefined, { numeric: true }) > 0) && <p>桌面客户端 {shell.version} 可用。<a href={shell.downloadUrl} target="_blank" rel="noreferrer">下载安装包</a>，安装后重新打开即可。</p>}
-        {status?.available?.map(item => <details key={`${item.component}-${item.version}`}><summary>{item.component === 'shell' ? '桌面客户端' : item.component === 'backend' ? '后台' : '界面'} {item.version}</summary><p style={{ whiteSpace: 'pre-wrap' }}>{item.notes || '维护更新'}</p></details>)}
-      </>}
-    </Card>
-    {canManage && <Card className="settings-card" title="后台内部模块">
-      <p>以下模块保持配套发布，随后台运行包一起更新。</p>
-      {status?.modules?.length ? <div className="component-module-list">{status.modules.map(module => <article key={module.name}><div><strong>{module.title}</strong><small>{module.name}</small></div><span>{module.version ?? '未安装或未声明版本'}</span></article>)}</div> : <p>当前后台未提供内部模块版本信息。</p>}
-      {status?.environment && <p className="component-version-requirements">Node.js {status.environment.node}{status.environment.chromium && ` · Chromium ${status.environment.chromium}`}</p>}
-    </Card>}
+  return { status, error, operation, busy, refresh, action }
+}
+
+function Requirements({ release }: { release: Release }) {
+  const r = release.requires
+  const items = [r?.backend && '后台服务 ≥ ' + r.backend, r?.shell && '桌面客户端 ≥ ' + r.shell,
+    r?.chromium && 'Chromium ≥ ' + r.chromium].filter(Boolean)
+  return items.length ? <details className="uc-require"><summary>查看兼容性要求</summary>{items.join(' · ')}</details> : null
+}
+
+function Notes({ release }: { release: Release }) {
+  return <>{release.notes && <p className="uc-notes">{release.notes}</p>}<Requirements release={release}/></>
+}
+
+const icons = { backend: 'server', frontend: 'web', shell: 'desktop' } as const
+const methods = { backend: '后台空闲时安装，服务会短暂重启', frontend: '安装后刷新页面', shell: '下载安装包并重新打开客户端' }
+
+function componentView(s: UpdateStatus, key: Component) {
+  const { downloads, desktop, pending } = targets(s)
+  const current = versions(s)[key]
+  const staged = pending.includes(key) ? s.staged?.[key] : undefined
+  const target = staged ? s.available?.find(r => r.id && r.id === staged.id) :
+    key === 'shell' ? desktop : downloads.find(r => r.component === key)
+  const changed = pending.includes(key)
+  const version = changed ? staged?.version ?? '内置版本' : target?.version
+  const blocked = s.plan?.blocked[key]
+  const known = s.available?.some(r => r.component === key)
+  const canCheck = s.plan?.enabled && s.plan.trusted && !s.previewPinned && !s.error
+  const label = !canCheck ? current ? '当前版本' : '未连接' :
+    changed ? s.pending ? '待安装' : '已下载' : target ? key === 'shell' ? '安装包' : s.plan?.automatic.includes(target.id!) ? '可更新' : '可重试' :
+    blocked?.length ? '需升级环境' : !current ? '未检测到' : !s.checkedAt ? '未检查' :
+    !known || s.error || s.serviceOffline ? '当前版本' : '已是最新'
+  return { current, version, target, staged, label, blocked, canCheck }
+}
+
+function ComponentList({ status: s }: { status: UpdateStatus }) {
+  const page = document.querySelector<HTMLMetaElement>('meta[name="pulse-frontend-version"]')?.content
+  return <section><h2>组件版本</h2><div className="uc-panel">
+    {components.map(key => {
+      const { current, target, version, staged, label, blocked, canCheck } = componentView(s, key)
+      const previous = s.previous?.[key]?.version
+      const latest = s.available?.find(r => r.component === key)
+      const tone = !canCheck ? '' : label === '已是最新' ? 'good' : blocked?.length ? 'warn' : version ? 'info' : ''
+      return <details className="uc-row" key={key}>
+        <summary><Icon name={icons[key]} size={19}/><strong>{labels[key]}</strong>
+          <span className="uc-version">{current ?? '—'}{canCheck && version && current !== version && <> → <b>{version}</b></>}</span>
+          <span className="uc-state" data-tone={tone}>{label}</span><Icon name="chevron-rounded" className="uc-chevron" size={16}/>
+        </summary>
+        <div className="uc-expanded">
+          <dl>
+            {current && <><dt>当前版本</dt><dd>{current}</dd></>}
+            {key === 'frontend' && page && page !== current && <><dt>本页面版本</dt><dd>{page}</dd></>}
+            {latest && latest.version !== version && latest.version !== current && <><dt>最新发布</dt><dd>{latest.version}</dd></>}
+            {staged && <><dt>已下载版本</dt><dd>{staged.version}</dd></>}
+            {!staged && target && <><dt>{key === 'shell' ? '安装包版本' : '最新兼容版本'}</dt><dd>{target.version}</dd></>}
+            {target?.bytes && <><dt>下载大小</dt><dd>{fileSize(target.bytes)}</dd></>}
+            <dt>生效方式</dt><dd>{methods[key]}</dd>
+            {previous && previous !== current && <><dt>上一版本</dt><dd>{previous}</dd></>}
+          </dl>
+          {blocked?.length && !staged ? <p>{explain(blocked[0])}</p> : null}
+          {target ? <Notes release={target}/> : latest && blocked?.length ? <Requirements release={latest}/> : null}
+          {key === 'shell' && canCheck && target && <Installer release={target}/>}
+        </div>
+      </details>
+    })}
+  </div></section>
+}
+
+function Installer({ release }: { release: Release }) {
+  return <a href={release.downloadUrl} target="_blank" rel="noreferrer">下载安装包</a>
+}
+
+function ReleaseDrawer({ status, close }: { status: UpdateStatus; close: () => void }) {
+  return <Drawer open title="更新内容" onClose={close} size={480} styles={{ wrapper: { maxWidth: '100vw' } }}>
+    {components.map(key => {
+      const { current, target } = componentView(status, key)
+      const other = status.available?.filter(r => r.component === key && r !== target)
+      return !target && !other?.length ? null : <section key={key} className="uc-log">
+        <h3>{labels[key]}</h3>
+        {target && <><strong>{current && current + ' → '}{target.version}</strong><Notes release={target}/></>}
+        {!!other?.length && <details><summary>{target ? '其他发布记录' : '发布记录'} · {other.length}</summary>
+          {other.map((r,i) => <article key={r.id ?? i}><strong>{r.version}</strong><Notes release={r}/></article>)}
+        </details>}
+      </section>
+    })}
+  </Drawer>
+}
+
+function Fold({ title, children, id }: { title: string; children: ReactNode; id: string }) {
+  return <details className="uc-row" id={id}>
+    <summary><strong>{title}</strong><Icon className="uc-chevron" name="chevron-rounded" size={16}/></summary>
+    <div className="uc-expanded">{children}</div>
+  </details>
+}
+type WorkLink = ((id: string) => void) | undefined
+function Diagnostics({ status: s, problem, openWork }: { status: UpdateStatus; problem: string; openWork: WorkLink }) {
+  const codes = new Set([problem, s.error, ...(s.blocked ?? []), ...targets(s).blocked, ...(s.plan?.applyBlocked ?? []), ...(s.plan?.rollbackBlocked ?? [])])
+  return <>
+    <dl>
+      <dt>更新阶段</dt><dd>{phases[s.phase ?? ''] ?? '未知'}</dd>
+      {s.checkedAt && <><dt>上次检查</dt><dd>{when(s.checkedAt)}</dd></>}
+      {s.lastFailure && <><dt>上次失败</dt><dd>{when(s.lastFailure.at)} · {s.lastFailure.version} · {safeCode(s.lastFailure.code)}</dd></>}
+    </dl>
+    {[...codes].map(code => code ? <p key={code}>{explain(code)} <code>{safeCode(code)}</code></p> : null)}
+    {s.recovery?.map((run, i) => <p key={run.runId}>任务 {i + 1} · {run.status === 'resumed' ? '已恢复' : run.status === 'finished' ? '已结束' :
+      run.status === 'blocked' ? '需要手动继续' : '等待恢复'} {run.error && safeCode(run.error)}{' '}
+      {openWork && <button className="uc-link" onClick={() => openWork(run.conversationId)}>打开原会话</button>}</p>)}
+  </>
+}
+
+function Environment({ status }: { status: UpdateStatus }) {
+  const [message, setMessage] = useState('')
+  return <>
+    <p>内部模块随后台服务一起更新。</p>
+    <dl>{status.modules?.map(m => <div className="uc-pair" key={m.name}><dt>{m.title}{m.name !== m.title && <small>{m.name}</small>}</dt><dd>{m.version ?? '未声明版本'}</dd></div>)}
+      {status.environment && <><dt>Node.js</dt><dd>{status.environment.node}</dd>
+        {status.environment.chromium && <><dt>Chromium</dt><dd>{status.environment.chromium}</dd></>}</>}
+    </dl>
+    <button className="uc-link" onClick={async () => {
+      try { await navigator.clipboard.writeText(publicVersions(status)); setMessage('已复制') }
+      catch { setMessage('复制失败，请手动复制版本号') }
+    }}>复制版本信息</button> <span role="status">{message}</span>
+  </>
+}
+function reveal(id: string) {
+  const section = document.getElementById(id)
+  if (section instanceof HTMLDetailsElement) {
+    section.open = true
+    section.querySelector('summary')?.focus({ preventScroll: true })
+    section.scrollIntoView({ block: 'nearest' })
+  }
+}
+
+type Confirmation = { rollback: boolean; snapshot: UpdateStatus }
+function ConfirmUpdate({ choice, cancel, confirm, busy }: {
+  choice: Confirmation; cancel: () => void; confirm: () => void; busy: boolean
+}) {
+  const { snapshot: s, rollback } = choice
+  const changes = rollback ? s.plan!.previous : s.plan!.staged
+  const target = rollback ? s.previous : s.staged
+  return <Modal open centered title={rollback ? '回退到上一版本？' : '立即安装更新？'}
+    onCancel={cancel} onOk={confirm} okText={rollback ? '确认回退' : '立即安装'} cancelText="取消"
+    okButtonProps={{ danger: rollback }} confirmLoading={busy} closable={!busy} cancelButtonProps={{ disabled: busy }}>
+    {changes.map(key => <p key={key}>{labels[key]}　{versions(s)[key] ?? '内置版本'} → {target?.[key]?.version ?? '内置版本'}</p>)}
+    {rollback && <p>将替换当前版本组合，并在后台空闲时应用。手动重试前，自动更新会跳过被回退的版本。</p>}
+    {changes.includes('backend') && <p>后台服务将短暂重启。{!rollback && 'Pulse 会尝试保存任务进度并在更新后恢复，部分任务可能需要手动继续。'}</p>}
+    {changes.includes('frontend') && <p>界面切换后需要刷新页面。</p>}
+  </Modal>
+}
+
+export function UpdateSettings({ transport, canManage, refresh, openWork }: {
+  transport: PulseWebTransport; canManage: boolean; refresh?: (() => void) | undefined; openWork?: WorkLink
+}) {
+  const { status: s, error, operation, busy, action, refresh: reload } = useUpdateStatus(transport)
+  const [logs, setLogs] = useState(false)
+  const [choice, setChoice] = useState<Confirmation>()
+  if (!s) return error ? <div role="alert">{explain(error)} <Button onClick={reload}>重新连接</Button></div> : <p role="status">正在读取更新状态…</p>
+  const current = generation()
+  const needsRefresh = Boolean(refresh && current && s.frontend && current !== s.frontend)
+  if (!canManage) return <div data-setting="updates" className="update-center"><section className="uc-panel uc-public">
+    <h2>用户界面 {s.frontendVersion}</h2><p>请在本机管理页查看完整版本并管理更新。</p>
+    {error && <p role="alert">{explain(error)}</p>}
+    {needsRefresh && <Button onClick={refresh}>保留草稿并刷新</Button>}
+  </section></div>
+  const view = summary(s, needsRefresh, error)
+  const plan = s.plan
+  const { desktop, pending } = targets(s)
+  const locked = busy || inFlight(s) || !!error
+  const enabled = plan?.enabled && plan.trusted && !s.previewPinned
+  const canForce = enabled && !!pending.length && !plan.applyBlocked.length && !s.force && !s.serviceOffline && !s.blocked?.includes('MANAGED_SERVICE_REQUIRED') && !s.error && !locked
+  const canRollback = enabled && !!plan.previous.length && !plan.rollbackBlocked.length && !s.pending && !locked
+  const blockedRuns = s.recovery?.filter(run => run.status === 'blocked') ?? []
+  const primary = () => {
+    switch (view.action) {
+      case 'versions': case 'diagnostics': return reveal(view.action)
+      case 'refresh': return refresh?.()
+      case 'reload': return void reload()
+      case 'check': case 'download': return void action(view.action)
+      case 'apply': return void action('apply', { expectedRevision: plan!.revision })
+    }
+  }
+  const confirm = async () => {
+    if (!choice || busy) return
+    await action(choice.rollback ? 'rollback' : 'apply', { expectedRevision: choice.snapshot.plan!.revision, force: !choice.rollback })
+    setChoice(undefined)
+  }
+  return <div data-setting="updates" className="update-center">
+    <section className="uc-panel uc-hero" data-tone={view.tone}>
+      <PulseBrand variant="app"/>
+      <div>
+        <div role="status"><h2>{view.title}</h2><p>{view.detail}</p></div>
+        {view.percent !== undefined && <progress value={view.percent} max={100} aria-label="下载进度"/>}
+        {s.checkedAt && <small>上次检查 · {when(s.checkedAt)}</small>}
+        {view.action && <div className="uc-actions">
+          {view.action === 'desktop' && desktop ? <Installer release={desktop}/> :
+            <Button type="primary" loading={busy} disabled={!!choice} onClick={primary}>{view.label}</Button>}
+          {canForce && <button className="uc-link" onClick={() => setChoice({ rollback: false, snapshot: s })}>立即安装</button>}
+          {enabled && !locked && !s.pending && !pending.length && (view.action === 'download' || view.action === 'desktop' || view.action === 'diagnostics') &&
+            <button className="uc-link" onClick={() => void action('check')}>检查更新</button>}
+          {desktop && view.action === 'download' && <Installer release={desktop}/>}
+          {view.tone === 'bad' && view.action === 'check' && <button className="uc-link" onClick={() => reveal('diagnostics')}>查看诊断</button>}
+        </div>}
+        {!!s.available?.length && <button className="uc-link uc-log-link" onClick={() => setLogs(true)}>查看本次更新内容 <Icon name="chevron-rounded" size={13}/></button>}
+      </div>
+    </section>
+    {s.serviceOffline && <aside role="status">后台未连接，当前显示已保存的版本信息。安排的更新将在托管后台启动后应用。</aside>}
+    {operation && <aside role="alert">{explain(operation)} <button className="uc-link" onClick={() => reveal('diagnostics')}>查看诊断</button></aside>}
+    {!!blockedRuns.length && <aside role="alert">{blockedRuns.length} 个任务需要手动继续。{' '}
+      {openWork && blockedRuns.length === 1 ? <button className="uc-link" onClick={() => openWork(blockedRuns[0]!.conversationId)}>打开原会话</button> :
+        <button className="uc-link" onClick={() => reveal('diagnostics')}>查看任务</button>}</aside>}
+    <ComponentList status={s}/>
+    {enabled && <section><h2>更新偏好</h2><div className="uc-panel uc-pref">
+      <div><strong>自动更新</strong><p>自动下载后台和界面更新，在后台空闲时安装。</p></div>
+      <Switch aria-label="自动更新" checked={!!s.autoDownload} disabled={locked || s.autoDownload === undefined}
+        onChange={autoDownload => void action('settings', { autoDownload })}/>
+    </div></section>}
+    <section><h2>高级选项</h2><div className="uc-panel">
+      <Fold title="内部模块与运行环境" id="versions"><Environment status={s}/></Fold>
+      <Fold title="更新诊断" id="diagnostics"><Diagnostics status={s} problem={error || operation} openWork={openWork}/></Fold>
+      {enabled && !!plan.previous.length && <button className="uc-rollback" disabled={!canRollback} onClick={() => setChoice({ rollback: true, snapshot: s })}>
+        {plan.rollbackBlocked.length ? '上一版本与当前环境不兼容' : '回退到上一版本'}<Icon className="uc-chevron" name="chevron-rounded" size={16}/>
+      </button>}
+    </div></section>
+    {logs && <ReleaseDrawer status={s} close={() => setLogs(false)}/>}
+    {choice && <ConfirmUpdate choice={choice} cancel={() => { if (!busy) setChoice(undefined) }} confirm={() => void confirm()} busy={busy}/>}
   </div>
 }
 
 export function FrontendUpdateNotice({ transport, enabled, refresh }: { transport: PulseWebTransport; enabled: boolean; refresh: () => void }) {
-  const current = document.querySelector<HTMLMetaElement>('meta[name="pulse-frontend"]')?.content
+  const current = generation()
   const { status } = useUpdateStatus(transport, enabled && Boolean(current))
-  if (!current || !status || status.frontend === current) return null
+  if (!current || !status?.frontend || status.frontend === current) return null
   return <aside className="pulse-update-notice" role="status"><span>界面已有新版本，刷新后使用。</span><Button size="small" onClick={refresh}>保留草稿并刷新</Button></aside>
 }

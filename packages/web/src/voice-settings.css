@@ -41,3 +41,17 @@
  .voice-footer>span { flex-basis:100%; }
  .voice-setup-row>.voice-actions { width:100%; }
 }
+.voice-settings .voice-primary{margin-top:14px;color:var(--muted);font-size:13px}
+.voice-settings .voice-overview>div{flex:1}
+.voice-settings .voice-runtime-controls{grid-template-columns:1fr;gap:0}
+.voice-settings .voice-runtime-control{border-top:1px solid var(--line);padding:14px 0 4px}
+.voice-settings .voice-runtime-control small{grid-column:1;max-width:54ch}
+.voice-settings .voice-services{grid-template-columns:minmax(0,1fr);gap:0;margin-top:8px}
+.voice-settings .voice-service .voice-fields{grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))}
+.voice-settings .voice-runtime-control .ant-switch{grid-column:2;grid-row:span 2}
+.voice-settings .voice-enrollment{border-radius:12px;padding:18px;background:color-mix(in srgb,var(--ink) 5%,transparent)}
+.voice-settings .voice-enrollment p{font-size:17px}
+.voice-settings .voice-metrics{width:100%;font-variant-numeric:tabular-nums;text-align:right}
+.voice-settings .voice-metrics :is(td,th){padding:8px 0;border-bottom:1px solid var(--line);font-size:13px}
+.voice-settings .voice-metrics :is(td,th):first-child{text-align:left}
+.voice-settings .voice-footer{position:sticky;bottom:0;background:var(--panel);z-index:3;padding:12px 0 max(12px,env(safe-area-inset-bottom))}

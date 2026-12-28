@@ -77,7 +77,10 @@ it('retains a concrete failed-check diagnosis and never accepts the failed run',
     const state = JSON.parse(await readFile(join(cwd, 'data/conversations', conv.id, 'runs', run.id, 'task-controller.json'), 'utf8'))
     expect({ plans, work, stageReviews, finalReviews, finalReplies }).toEqual({ plans: 2, work: 3, stageReviews: 2, finalReviews: 1, finalReplies: 1 })
     expect(state.budgetStopped).toContain('MODEL_BUDGET_CHECKPOINT:')
-    expect(state.actualBudget).toMatchObject({ limit: 9, used: 8, workAllowed: false, verificationAllowed: true, finalAllowed: true })
+    // The scheduler stopped before dispatch. The admission view is recomputed
+    // after verification, when one slot remains for the presentation request.
+    expect((await run.usage()).modelCalls).toBe(9)
+    expect(state.actualBudget).toMatchObject({ limit: 9, used: 8, workAllowed: true, verificationAllowed: true, finalAllowed: true })
     expect(state.finalReviewStatus).toBe('needs_work')
     expect(state.finalReview).toEqual([expect.objectContaining({ criterionId: 'criterion-1', status: 'unverifiable' })])
     expect(state.recoveryAttempts).toHaveLength(1)

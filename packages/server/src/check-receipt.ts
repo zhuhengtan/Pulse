@@ -1,5 +1,5 @@
 import { pythonCheckInputs } from './python-check-inputs.js'
-import { promises as fs } from 'node:fs'
+import { promises as fs, constants } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { dirname, extname, join, relative, resolve } from 'node:path'
 import { readOnlySystemGit } from './system-git.js'
@@ -330,8 +330,41 @@ export async function assertCheckEdit(root: string, store: string, path: string,
   throw Object.assign(new Error('FROZEN_TEST_CHANGE: no file written. Preserve every original import and the complete original test body, including placeholder assertions. If test additions are authorized, append new cases after that body; otherwise create a separate candidate test. Do not replace or remove the baseline. ' + appendConstraint), { code: 'FROZEN_TEST_CHANGE', details: { path: key, additionsAllowed: sources[key] !== undefined, constraints: appendConstraint, suggestedRead: { path: key }, nextTools: ['fs.read', 'fs.apply_patch'] } })
 }
 
+// The project inventory already enumerates JS/TS sources. Large generated files
+// need an identity, but no parsing. Named checks still require the import closure.
+async function projectSourceDigest(path: string, available: number) {
+  const changed = () => Object.assign(new Error('Check input changed during capture.'), { code: 'CHECK_INPUT_CHANGED' })
+  const before = await fs.lstat(path, { bigint: true })
+  if (!before.isFile() || await fs.realpath(path) !== path) throw changed()
+  if (before.size > BigInt(available)) throw Object.assign(new Error('Check manifest exceeds byte budget.'), { code: 'CHECK_SCOPE_TOO_LARGE' })
+  const matches = (s: typeof before) => s.isFile() && s.dev === before.dev && s.ino === before.ino && s.size === before.size && s.ctimeNs === before.ctimeNs && s.mtimeNs === before.mtimeNs
+  const file = await fs.open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+  try {
+    if (!matches(await file.stat({ bigint: true }))) throw changed()
+    const digest = createHash('sha256'), buffer = Buffer.alloc(64 * 1024), size = Number(before.size)
+    for (let pos = 0; pos < size;) {
+      const { bytesRead } = await file.read(buffer, 0, Math.min(size - pos, buffer.length), pos)
+      if (!bytesRead) throw changed()
+      digest.update(buffer.subarray(0, bytesRead))
+      pos += bytesRead
+    }
+    if (!matches(await file.stat({ bigint: true })) || !matches(await fs.lstat(path, { bigint: true })) || await fs.realpath(path) !== path) throw changed()
+    return { size, hash: digest.digest('hex') }
+  } finally { await file.close() }
+}
+
 /** Named checks include their local import closure. Project scripts use a conservative source tree. */
-export async function captureCheck(root: string, cwd: string, command: string, args: string[], allDefinitions = false, version: 1 | 2 | 3 | 4 = 2, savedScope?: CheckReceipt['scope']): Promise<CheckReceipt> {
+export function captureCheck(root: string, cwd: string, command: string, args: string[], allDefinitions = false, version: 1 | 2 | 3 | 4 = 2, savedScope?: CheckReceipt['scope']) {
+  return buildManifest(root, cwd, command, args, allDefinitions, version, savedScope)
+}
+
+/** Inventory for the dependency constraint only. This must never be exposed
+ * as a successful execution receipt or replace a complete check manifest. */
+export async function packageManifestPaths(root: string) {
+  return Object.keys((await buildManifest(root, root, 'node', [], false, 4, undefined, 'packages')).files)
+}
+
+async function buildManifest(root: string, cwd: string, command: string, args: string[], allDefinitions = false, version: 1 | 2 | 3 | 4 = 2, savedScope?: CheckReceipt['scope'], definitionsOnly: boolean | 'packages' = false): Promise<CheckReceipt> {
   root = await fs.realpath(root)
   cwd = await fs.realpath(cwd)
   const files = new FilesystemTool(root), versions: Record<string, string> = {}, definitions: Record<string, string> = {}
@@ -360,6 +393,16 @@ export async function captureCheck(root: string, cwd: string, command: string, a
   const named = savedScope ? savedScope.mode === 'explicit' : pending.length > 0
   const scope: NonNullable<CheckReceipt['scope']> = { mode: named ? 'explicit' : 'project', inputs: seeds.map(p => relative(root, p).replaceAll('\\', '/')), coverage: named ? /(?:^|[/\\])(?:xmllint|jq)$/.test(command) ? 'declared-inputs' : 'unknown-dynamic' : 'conservative' }
 
+  // Admission freezes definitions, never uses this reduced set as execution
+  // evidence. Keep all Python entry points for their dynamic local imports.
+  // Actual checks still need the full named closure or conservative manifest.
+  let scanned = 0
+  const enqueue = (path: string) => {
+    if (++scanned > 200_000) throw Object.assign(new Error('Repository inventory too large; select a module.'), { code: 'CHECK_SCOPE_TOO_LARGE' })
+    if (definitionsOnly === 'packages' && !/(?:^|[\\/])package\.json$/.test(path)) return
+    if (definitionsOnly && !/(?:test|spec|check|verify|lint)|(?:^|\/)package\.json$|\.py$/i.test(relative(root, path).replaceAll('\\','/'))) return
+    pending.push(path)
+  }
   if (!named) {
     // Include tracked checks even if ignored later, but exclude ignored generated
     // run data. A broad filesystem walk otherwise freezes old Runtime snapshots.
@@ -376,7 +419,7 @@ export async function captureCheck(root: string, cwd: string, command: string, a
     if (inventory !== undefined) {
       for (const path of inventory.split('\0')) {
         if (!path || path.split(/[/\\]/).some(part => /^(?:\.|node_modules$|dist$|build$|coverage$|data$|logs$)/.test(part))) continue
-        if (/\.(?:[cm]?[jt]sx?|py|sh|json|toml|yaml|yml)$/.test(path)) pending.push(resolve(cwd, path))
+        if (/\.(?:[cm]?[jt]sx?|py|sh|json|toml|yaml|yml)$/.test(path)) enqueue(resolve(cwd, path))
       }
       if (pending.length > 20_000) throw Object.assign(new Error('Check scope exceeds bounded manifest; use a named check.'), { code: 'CHECK_SCOPE_TOO_LARGE' })
     } else {
@@ -385,7 +428,7 @@ export async function captureCheck(root: string, cwd: string, command: string, a
         if (/^(?:\.|node_modules$|dist$|build$|coverage$|data$|logs$)/.test(item.name)) continue
         const path = join(dir, item.name)
         if (item.isDirectory()) await visit(path)
-        else if (item.isFile() && /\.(?:[cm]?[jt]sx?|py|sh|json|toml|yaml|yml)$/.test(item.name)) pending.push(path)
+        else if (item.isFile() && /\.(?:[cm]?[jt]sx?|py|sh|json|toml|yaml|yml)$/.test(item.name)) enqueue(path)
         if (pending.length > 20_000) throw Object.assign(new Error('Check scope exceeds bounded manifest; use a named check.'), { code: 'CHECK_SCOPE_TOO_LARGE' })
       }
     }
@@ -403,8 +446,18 @@ export async function captureCheck(root: string, cwd: string, command: string, a
       try { versions[key] = await files.hash(path) } catch (error) { if ((error as { code?: string }).code !== 'ENOENT') throw error }
       continue
     }
-    let text: string
-    try { const read = await files.readLimited(path, 1_000_000); if (read.truncated) throw Object.assign(new Error('Check input exceeds per-file manifest bound.'), { code: 'CHECK_SCOPE_TOO_LARGE' }); text = read.content } catch (e) { if ((e as { code?: string }).code === 'ENOENT') continue; throw e }
+    let read
+    try { read = await files.readLimited(path, 1_000_000) }
+    catch (e) { if ((e as { code?: string }).code === 'ENOENT') continue; throw e }
+    if (read.truncated) {
+      if (named || version < 2 || !/\.[cm]?[jt]sx?$/.test(path)) throw Object.assign(new Error('Check input exceeds per-file manifest bound.'), { code: 'CHECK_SCOPE_TOO_LARGE' })
+      const digest = await projectSourceDigest(path, 64 * 1024 * 1024 - bytes)
+      bytes += digest.size
+      versions[key] = digest.hash
+      if (/(?:test|spec|check|verify|lint)/i.test(key)) definitions[key] = digest.hash
+      continue
+    }
+    const text = read.content
     bytes += Buffer.byteLength(text)
     if (bytes > 64 * 1024 * 1024) throw Object.assign(new Error('Check manifest exceeds byte budget.'), { code: 'CHECK_SCOPE_TOO_LARGE' })
     if (version >= 4 && path.endsWith('.py') && /(?:^|[/\\])python3?$/.test(command)) {
@@ -503,7 +556,8 @@ export async function finishCheck(root: string, before: CheckReceipt, store?: st
 
 export async function freezeCheckDefinitions(root: string, store: string, allowTestAdditions = false, allowCandidateChanges = true, version: 2 | 3 | 4 = 2, mutableRepositoryTests = false): Promise<void> {
   try { await fs.access(join(store, 'original.json')); return } catch { /* New run. */ }
-  const receipt = await captureCheck(root, root, 'node', ['--test'], true, version)
+  // The reduced manifest is deliberately private to admission.
+  const receipt = await buildManifest(root, root, 'node', ['--test'], true, version, undefined, version === 4)
   await fs.mkdir(store, { recursive: true })
   await fs.writeFile(join(store, 'repository-test-policy.json'), JSON.stringify({ mutable: mutableRepositoryTests }), { flag: 'wx', mode: 0o600 }).catch(error => { if (error.code !== 'EEXIST') throw error })
   await fs.writeFile(join(store, 'candidate-test-policy.json'), JSON.stringify({ mutable: allowCandidateChanges }), { flag: 'wx', mode: 0o600 }).catch(error => { if (error.code !== 'EEXIST') throw error })

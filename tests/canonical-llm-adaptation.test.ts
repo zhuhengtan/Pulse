@@ -14,6 +14,23 @@ import {
 } from '@hunterzhu/pulse-adapters'
 
 describe('Canonical LLM Adaptation Layer', () => {
+  it.each(['ollama', 'ollama-remote', 'ollama-cloud', 'openai'])('preserves tool pairs and encodes empty repair history for %s', (provider) => {
+    const empty = provider === 'openai' ? null : ''
+    const messages: Parameters<typeof toOpenAIPayload>[0]['messages'] = [
+      { role: 'assistant', content: null, toolCalls: [{ id: 'a', name: 'read', arguments: '{}' }] },
+      { role: 'tool', content: 'data', toolCallId: 'a' },
+      { role: 'assistant', content: null },
+      { role: 'user', content: 'Continue' },
+    ]
+    const payload = toOpenAIPayload({ messages }, resolveModelCapability('qwen3.5:9b', provider), provider)
+    expect(payload.messages).toEqual([
+      { role: 'assistant', content: empty, tool_calls: [{ id: 'a', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+      { role: 'tool', content: 'data', tool_call_id: 'a' },
+      { role: 'assistant', content: empty }, { role: 'user', content: 'Continue' },
+    ])
+    expect(messages[2]?.content).toBeNull()
+  })
+
   const dummyProjection: LLMRequestProjection = {
     contextSpec: {
       globalSnapshotVersion: 0,
@@ -81,7 +98,7 @@ describe('Canonical LLM Adaptation Layer', () => {
 
       // Tools should be sanitized and aliases mapped
       expect(canonical.tools).toHaveLength(1)
-      expect(canonical.tools![0].name).toBe('calculate_sum')
+      expect(canonical.tools?.[0]?.name).toBe('calculate_sum')
       expect(toolNameAliases.get('calculate_sum')).toBe('calculate/sum')
 
       // Messages check
@@ -177,8 +194,8 @@ describe('Canonical LLM Adaptation Layer', () => {
 
       expect(clientSchemaValidationRequired).toBe(true)
       expect(adapted.structuredOutput?.mode).toBe('json_object')
-      expect(adapted.messages[0].role).toBe('system')
-      expect(adapted.messages[0].content).toContain(JSON.stringify(sampleSchema))
+      expect(adapted.messages[0]?.role).toBe('system')
+      expect(adapted.messages[0]?.content).toContain(JSON.stringify(sampleSchema))
     })
 
     it('adapts reasoning for OpenAI o-series by stripping temperature and using max_completion_tokens', () => {
@@ -377,7 +394,7 @@ describe('Canonical LLM Adaptation Layer', () => {
     })
 
     it('does not retry when a different parameter is rejected', async () => {
-      const fetchMock = vi.fn(async () => new Response(JSON.stringify({ error: { message: "Unknown parameter: 'max_completion_tokens'", type: 'invalid_request_error', param: 'max_completion_tokens' } }), { status: 400, headers: { 'content-type': 'application/json' } }))
+      const fetchMock = vi.fn(async (_url: unknown, _init?: RequestInit) => new Response(JSON.stringify({ error: { message: "Unknown parameter: 'max_completion_tokens'", type: 'invalid_request_error', param: 'max_completion_tokens' } }), { status: 400, headers: { 'content-type': 'application/json' } }))
       vi.stubGlobal('fetch', fetchMock)
       try {
         const adapter = new OpenAICompatibleAdapter('openai-compatible', { provider: 'openai-compatible', reasoningEffort: 'low', defaultModel: 'o1' })
@@ -392,7 +409,7 @@ describe('Canonical LLM Adaptation Layer', () => {
     })
 
     it('keeps strict json_schema when the model name contains deepseek', async () => {
-      const fetchMock = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"ok":true}' }, finish_reason: 'stop' }] }), { status: 200, headers: { 'content-type': 'application/json' } }))
+      const fetchMock = vi.fn(async (_url: unknown, _init?: RequestInit) => new Response(JSON.stringify({ choices: [{ message: { content: '{"ok":true}' }, finish_reason: 'stop' }] }), { status: 200, headers: { 'content-type': 'application/json' } }))
       vi.stubGlobal('fetch', fetchMock)
       try {
         await new OpenAICompatibleAdapter('compatible', { provider: 'openai-compatible', defaultModel: 'deepseek-chat' }).executeAttempt({
@@ -409,7 +426,7 @@ describe('Canonical LLM Adaptation Layer', () => {
     })
 
     it('sends provider tool history through the OpenAI adapter', async () => {
-      const fetchMock = vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }), { status: 200, headers: { 'content-type': 'application/json' } }))
+      const fetchMock = vi.fn(async (_url: unknown, _init?: RequestInit) => new Response(JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }), { status: 200, headers: { 'content-type': 'application/json' } }))
       vi.stubGlobal('fetch', fetchMock)
       try {
         await new OpenAICompatibleAdapter('openai', { provider: 'openai', defaultModel: 'gpt-4.1' }).executeAttempt({ request: historyProjection, signal: new AbortController().signal })

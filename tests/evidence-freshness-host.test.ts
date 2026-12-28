@@ -123,19 +123,23 @@ it.each(['unchanged', 'before-stage', 'during-stage', 'during-final'])('verifies
     expect(writes).toHaveLength(1)
     expect(writes[0][1].outcome).toMatchObject({ status: 'succeeded', resultRef: expect.any(String) })
     const writeRef = writes[0][1].outcome.resultRef
-    // Exercise the whole freshness recovery, then stop repeated unrelated goal
-    // retries at the same model-budget checkpoint. Keep each verifier boundary
-    // and the original model-reply versus fallback presentation path.
+    // A readback follows the write. Both refer to the same file and both
+    // must become unusable if its version changes during either review.
+    const tools = snapshot.state.state.effects.map(([, e]: any) => e).filter((e: any) => e.kind === 'tool')
+    expect(tools.map((e: any) => e.input.name)).toEqual(['fs.write', 'fs.read'])
+    expect(tools[1].key).toMatch(/^readback-/)
+    expect(tools[1].outcome).toMatchObject({status:'succeeded',resultRef:expect.any(String)})
     const expectedPhases = {
-      unchanged: ['plan', 'work', 'work', 'stage', 'final', 'reply'],
-      'before-stage': ['plan', 'work', 'work', 'work', 'stage', 'plan', 'work', 'stage', 'final', 'reply'],
-      'during-stage': ['plan', 'work', 'work', 'stage', 'work', 'stage', 'plan', 'work', 'stage', 'final'],
-      'during-final': ['plan', 'work', 'work', 'stage', 'final', 'work', 'stage', 'plan', 'final', 'reply'],
+      unchanged: ['plan', 'work', 'work', 'stage', 'final'],
+      'before-stage': ['plan', 'work', 'work', 'work', 'stage', 'work', 'stage', 'reply'],
+      'during-stage': ['plan', 'work', 'work', 'stage', 'work', 'stage', 'work', 'stage', 'final', 'final'],
+      'during-final': ['plan', 'work', 'work', 'stage', 'final', 'work', 'stage', 'work', 'stage', 'final'],
     }[change]!
     expect(phases).toEqual(expectedPhases)
-    expect(plans).toBe(change === 'unchanged' ? 1 : 2)
+    expect(plans).toBe(1)
     expect(stageReviews).toBe(expectedPhases.filter(phase => phase === 'stage').length)
-    expect((await run.usage()).modelCalls).toBeLessThanOrEqual(10)
+    expect((await run.usage()).modelCalls).toBe(expectedPhases.length)
+    expect(expectedPhases.length).toBeLessThanOrEqual(10)
     if (change === 'unchanged') {
       expect(work).toBe(2)
       expect(state.goalRecoveries).toBe(0)
@@ -144,26 +148,19 @@ it.each(['unchanged', 'before-stage', 'during-stage', 'during-final'])('verifies
       expect(state.budgetStopped).toBeUndefined()
       expect(outcome.text).toContain('Greeting saved.')
     } else {
+      const stale = [writeRef, tools[1].outcome.resultRef]
       expect(state.reliability.invalidations).toEqual([
-        expect.objectContaining({ code: 'EVIDENCE_CHANGED', refs: [writeRef] }),
+        expect.objectContaining({ code: 'EVIDENCE_CHANGED', refs: stale }),
       ])
-      expect(state.reliability.excludedRefs).toEqual([writeRef])
+      expect(state.reliability.excludedRefs).toEqual(stale)
+      for (const ref of stale) expect((await run.taskOutcome())?.evidenceRefs).not.toContain(ref)
       expect(Object.values(state.reliability.freshness)).toEqual([1])
-      expect(state.priorTasks).toHaveLength(1)
-      expect(state.priorTasks[0]).toMatchObject({ freshnessRecoveries: 1, attempts: 2, status: 'blocked', candidateRef: expect.any(String) })
-      expect(state.priorTasks[0].note).toContain('CHECK_EVIDENCE_MISSING')
-      expect(state.goalRecoveries).toBe(1)
-      expect(state.recoveryAttempts).toHaveLength(1)
-      expect(state.recoveryAttempts[0]).toMatchObject({ result: 'pending' })
-      expect(state.budgetStopped).toContain('MODEL_BUDGET_CHECKPOINT')
-      expect(state.actualBudget.workAllowed).toBe(false)
+      expect(state.priorTasks).toHaveLength(0)
+      expect(state.tasks[0]).toMatchObject({freshnessRecoveries: 1, attempts: 3, status:'blocked'})
+      expect(state.tasks[0].note).toContain('NO_PROGRESS')
+      expect(state.goalRecoveries).toBe(0)
+      expect(state.recoveryAttempts ?? []).toHaveLength(0)
       expect(outcome.text).not.toBe('Greeting saved.')
-      if (change === 'during-final') {
-        // The native freshness work and stage review finished before the goal
-        // replan. Its next stage must not dispatch before the checkpoint.
-        expect(state.tasks[0].candidateRef).toBeUndefined()
-        expect(state.tasks[0].note).toContain('MODEL_BUDGET_CHECKPOINT')
-      }
     }
     expect(await readFile(join(cwd, 'greeting.txt'), 'utf8')).toBe(change === 'unchanged' ? 'ready' : `external change ${change === 'before-stage' ? 'before stage' : change === 'during-stage' ? 'during stage' : 'during final'} verifier`)
   } finally { await host.close(); await rm(cwd, { recursive: true, force: true }) }
@@ -215,7 +212,8 @@ it.each([
     expect([...controller.priorTasks, ...controller.tasks].filter((item: any) => ['baseline', 'append', 'behavior'].includes(item.id) && item.status === 'passed').map((item: any) => item.id).sort()).toEqual(['append', 'baseline', 'behavior'])
     const tools = runtime.effects.filter(([, e]: any) => e.kind === 'tool').map(([, e]: any) => e)
     const summary = tools.map((e: any) => `${e.input.name}:${e.input.arguments.args?.join(' ') ?? e.input.arguments.path}`)
-    expect(summary).toEqual(['shell.exec:--test feature.test.mjs', 'fs.apply_patch:feature.test.mjs', 'shell.exec:--check feature.test.mjs', 'shell.exec:--test feature.test.mjs'])
+    expect(summary).toEqual(['shell.exec:--test feature.test.mjs', 'fs.apply_patch:feature.test.mjs', 'shell.exec:--check feature.test.mjs', 'fs.read:feature.test.mjs', 'shell.exec:--test feature.test.mjs'])
+    expect(tools[3].key).toMatch(/^readback-/)
     expect(tools.every((e: any) => e.state === 'succeeded')).toBe(true)
     expect((await run.usage()).modelCalls).toBeLessThanOrEqual(24)
     expect((await readFile(join(cwd, 'feature.test.mjs'), 'utf8')).startsWith(original)).toBe(true)

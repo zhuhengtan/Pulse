@@ -39,7 +39,7 @@ const failure = (code: string) => Object.assign(new Error(code), { code, retryab
 
 /** Only the persisted continuous program blocks acceptance on a live or unknown shell. */
 export function shellAcceptanceGate(programVersion: string | undefined): boolean {
-  return programVersion === '57' || programVersion === '58'
+  return programVersion === '57' || programVersion === '58' || programVersion === '59' || programVersion === '60' || programVersion === '61'
 }
 
 export async function blockAcceptanceIfShellBusy(programVersion: string | undefined, runDirectory: string | undefined, readyServices: ReadonlySet<string> = new Set()): Promise<void> {

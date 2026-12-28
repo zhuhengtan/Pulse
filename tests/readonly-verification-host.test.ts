@@ -38,11 +38,16 @@ it.each(['bounded-count', 'sensitive-count', 'declared-test-glob', 'data-script-
     const conversation = await host.createConversation(), run = await host.sendMessage(conversation.id, { text })
     const observations: any[] = []
     for await (const event of run.events) if (event.type === 'observation') observations.push(event.data)
-    const denied = sensitive || mode === 'data-script-readonly'
-    // Sensitive cat reads require a user decision before any model reviewer.
-    expect(safetyReviews).toBe(denied && mode !== 'data-script-sensitive-read' ? 1 : 0)
+    const prohibited = mode === 'data-script-readonly'
+    const denied = sensitive || prohibited
+    // Explicit user restrictions short-circuit model review. Sensitive
+    // cat reads still require a user decision before any model reviewer.
+    expect(safetyReviews).toBe(sensitive && mode !== 'data-script-sensitive-read' ? 1 : 0)
     expect(runShell).toHaveBeenCalledTimes(denied ? 0 : 1)
     if (!denied) expect(vi.mocked(runShell).mock.calls[0]?.slice(0, 2)).toEqual([input.command, input.args])
-    expect(observations).toContainEqual(expect.objectContaining({ tool: 'shell.exec', status: denied ? 'failed' : 'succeeded', ...(denied ? { result: expect.objectContaining({ code: 'AI_APPROVAL_DENIED' }) } : {}) }))
+    const failure = prohibited ? { code:'USER_TOOL_RESTRICTION', retryable:false } : { code:'AI_APPROVAL_DENIED' }
+    expect(observations).toContainEqual(expect.objectContaining({ tool: 'shell.exec', status: denied ? 'failed' : 'succeeded',
+      ...(denied ? { result: expect.objectContaining(failure) } : {}) }))
+    if (prohibited) expect(observations.filter(o => o.tool === 'shell.exec')).toHaveLength(1)
   } finally { await host.close(); await rm(cwd, { recursive: true, force: true }) }
 })

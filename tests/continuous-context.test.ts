@@ -115,3 +115,21 @@ it('retains command identity for a cancelled asynchronous check with a null exit
   const outcome = await runtime.start(runtime.createAgent('check', program).agentId).outcome()
   expect(runtime.state.results.get(outcome.resultRef!)?.value).toMatchObject({ command: 'node --test check.test.mjs', args: { command: 'node', args: ['--test', 'check.test.mjs'] } })
 })
+
+it('a later rejection, mixed verdict, optional coverage gap or foreign result prevents reuse',()=>{
+  const runtime=new PulseRuntime()
+  for(const name of ['old','latest']){
+    runtime.state.effects.set(name,{outcome:{status:'succeeded',resultRef:name}} as any)
+    runtime.state.results.set(name,{id:name,effectId:name,privacy:'public',value:{finishReason:'stop',structured:{status:'passed'}}} as any)
+    runtime.state.events.push({type:'effect.execution_metadata',effectId:name,data:{verificationFingerprint:'same'}} as any)
+  }
+  expect(reusableVerification(runtime,'same')?.ref).toBe('latest')
+  const last=runtime.state.results.get('latest')!
+  for(const structured of [{status:'passed',criteria:[{status:'not_met'}]},{status:'passed',untested:['build']},{status:'needs_work'}]){
+    ;(last.value as any).structured=structured
+    expect(reusableVerification(runtime,'same')).toBeUndefined()
+  }
+  ;(last.value as any).structured={status:'passed'}
+  runtime.state.results.set('latest',{...last,effectId:'old'})
+  expect(reusableVerification(runtime,'same')).toBeUndefined()
+})

@@ -100,7 +100,8 @@ describe.skipIf(!hardwareTestTlsAvailable || process.platform === 'win32')('real
     if (scenario === 'approved') expect(commands).toMatchObject([{ status: 'observed', evidence: { source: 'simulator' } }])
     else if (scenario === 'denied') expect(commands).toEqual([])
     else { expect(commands).toMatchObject([{ status: 'failed', reason: 'DEVICE_NOT_AUTHORIZED' }]); expect((await host.deviceUse.status()).devices.find(d => d.deviceId === 'sim:light')?.state.power).toBe(false) }
-    expect(speech).toHaveBeenCalledWith(`Synthetic final for ${scenario}.`)
+    expect(speech).toHaveBeenCalledTimes(1)
+    expect(speech).toHaveBeenCalledWith(`Synthetic final for ${scenario}.`, expect.any(AbortSignal), expect.objectContaining({autoSpeak:true}))
     // Finish any outstanding polling callback before resource closure.
     await expect.poll(() => voice.diagnostics().active).toBe(0)
   }, 15_000)

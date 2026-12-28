@@ -2,7 +2,7 @@ import { expect, it } from 'vitest'
 import { PulseRuntime, type JsonValue } from '@hunterzhu/pulse-runtime'
 import { buildTaskControllerProgram } from '../packages/server/src/task-controller/program.js'
 
-it('runs independent ready stages in a connected dependency graph concurrently before fan-in', async () => {
+it.each([false, true])('runs independent ready stages concurrently before fan-in (work policy %s)', async enabled => {
   const objective = 'Implement independent modules in parallel, then integrate them.'
   let agentId = '', overlapping = 0, integratedAfterBoth = false
   const turns = new Map<string, number>(), started = new Set<string>(), active = new Set<string>()
@@ -18,8 +18,8 @@ it('runs independent ready stages in a connected dependency graph concurrently b
     }
     if (effect.key?.startsWith('plan')) return { value: { tasks: [
       { id: 'inspect', kind: 'verify', goal: 'Read input.mjs', check: 'Input inspected', dependsOn: [], criterionIds: ['c1'] },
-      { id: 'a', kind: 'edit', goal: 'Create module-a.mjs', check: 'Module saved', dependsOn: ['inspect'], criterionIds: ['c2'] },
-      { id: 'b', kind: 'edit', goal: 'Create module-b.mjs', check: 'Module saved', dependsOn: ['inspect'], criterionIds: ['c3'] },
+      { id: 'a', kind: 'edit', goal: 'Read input.mjs and create module-a.mjs', scope:{reads:['input.mjs'],writes:['module-a.mjs']}, check: 'Module saved', dependsOn: ['inspect'], criterionIds: ['c2'] },
+      { id: 'b', kind: 'edit', goal: 'Read input.mjs and create module-b.mjs', scope:{reads:['input.mjs'],writes:['module-b.mjs']}, check: 'Module saved', dependsOn: ['inspect'], criterionIds: ['c3'] },
       { id: 'join', kind: 'edit', goal: 'Create registry.mjs', check: 'Integration saved', dependsOn: ['a', 'b'], criterionIds: ['c4'] },
     ] } }
     const current = state()
@@ -44,7 +44,7 @@ it('runs independent ready stages in a connected dependency graph concurrently b
     if (id === 'join') integratedAfterBoth = current.tasks.filter((t: any) => ['a', 'b'].includes(t.id)).every((t: any) => t.status === 'passed')
     return { value: { finishReason: 'tool_calls', toolCalls: [{ name: id === 'inspect' ? 'fs.read' : 'fs.write', input: { path: id === 'inspect' ? 'input.mjs' : id === 'join' ? 'registry.mjs' : 'module-' + id + '.mjs', content: 'export const ready = true\n' } }] } }
   } })
-  agentId = runtime.createAgent({ goal: objective, program, initialGlobal: { taskRecord: { schemaVersion: 1, runId: 'parallel', objective, acceptanceCriteria: ['c1', 'c2', 'c3', 'c4'].map(id => ({ id, description: 'Requirement ' + id })), status: 'in_progress', replanCount: 0, attempts: [], evidenceRefs: [], excludedRefs: [] } } as JsonValue }).agentId
+  agentId = runtime.createAgent({ goal: objective, program, initialGlobal: { taskRecord: { schemaVersion: 1, ...(enabled ? { workPolicyVersion: 1 } : {}), runId: 'parallel', objective, acceptanceCriteria: ['c1', 'c2', 'c3', 'c4'].map(id => ({ id, description: 'Requirement ' + id })), status: 'in_progress', replanCount: 0, attempts: [], evidenceRefs: [], excludedRefs: [] } } as JsonValue }).agentId
   try {
     const outcome = await runtime.start(agentId).outcome()
     expect(outcome, JSON.stringify(outcome)).toMatchObject({ status: 'succeeded' })

@@ -2,7 +2,7 @@ import { expect, it } from 'vitest'
 import { PulseRuntime, type JsonValue } from '@hunterzhu/pulse-runtime'
 import { buildTaskControllerProgram } from '../packages/server/src/task-controller/program.js'
 
-async function runReview(options: { version?: '18' | '19'; verdict?: 'passed' | 'not_met' | 'unverifiable'; repeated?: boolean; changing?: boolean; reason?: string; exhausted?: boolean; frozen?: boolean } = {}) {
+async function runReview(options: { replyOnly?:boolean; untested?:'build'|'browser'; objective?:string; version?: '18' | '19'; verdict?: 'passed' | 'not_met' | 'unverifiable'; repeated?: boolean; changing?: boolean; reason?: string; exhausted?: boolean; frozen?: boolean } = {}) {
   let agentId = '', plans = 0, finals = 0, calls = 0
   // Repeated failures retry the same settled correction, rather than inventing
   // a new artifact/hash on each plan. Changing rationale alone is not progress.
@@ -28,18 +28,18 @@ async function runReview(options: { version?: '18' | '19'; verdict?: 'passed' | 
     const state = (lane.context.state as any)?.taskControllerChain ?? global().taskController
     if (effect.key?.startsWith('verify-stage')) {
       const task = state.tasks.find((t: any) => t.id === state.activeId)
-      return { value: { status: 'passed', evidenceRefs: task.evidenceRefs, note: 'Stage contribution verified' } }
+      return { value: { status: 'passed', evidenceRefs: task.evidenceRefs, note: 'Stage contribution verified', ...(options.untested?{untested:[options.untested]}:{}) } }
     }
     if (effect.key?.startsWith('verify-task')) {
       finals++
-      const status = options.verdict ?? (plans > 1 && !options.repeated && !options.changing ? 'passed' : 'not_met')
+      const status = options.replyOnly && finals>1 ? 'passed' : options.verdict ?? (plans > 1 && !options.repeated && !options.changing ? 'passed' : 'not_met')
       return { value: { criteria: [{ criterionId: 'c1', status, evidenceRefs: state.tasks.flatMap((t: any) => t.evidenceRefs), rationale: options.reason ?? `Missing input validation${options.changing ? ` ${finals}` : ''}` }] } }
     }
     const taskId = (lane.resume.locals as any).taskControllerTaskId ?? state.activeId
     const turn = (turns.get(taskId) ?? 0) + 1; turns.set(taskId, turn)
     return { value: turn === 1 ? { finishReason: 'tool_calls', toolCalls: [{ name: plans > 1 && options.reason?.startsWith('EVIDENCE_CHANGED') ? 'fs.read' : 'fs.write', input: { path: plans === 1 || options.reason?.startsWith('EVIDENCE_CHANGED') ? 'module.mjs' : correctionPath(), content: 'export const validation = true\n' } }] } : { text: 'Stage done', finishReason: 'stop' } }
   } })
-  const record: JsonValue = { schemaVersion: 1, runId: 'review', objective: 'Create module and reject invalid input', acceptanceCriteria: [{ id: 'c1', description: 'Invalid input is rejected' }], status: 'in_progress', replanCount: 0, attempts: [], evidenceRefs: [], excludedRefs: [], ...(options.frozen ? { acceptanceChecks: [{ id: 'validation', description: 'Caller-owned invalid-input check', criterionIds: ['c1'], toolName: 'host.check', input: {}, expectedChecks: ['reject-invalid'], covers: [] }] } : {}) }
+  const record: JsonValue = { schemaVersion: 1, runId: 'review', objective: options.objective??'Create module and reject invalid input', acceptanceCriteria: [{ id: 'c1', description: 'Invalid input is rejected' }], status: 'in_progress', replanCount: 0, attempts: [], evidenceRefs: [], excludedRefs: [], ...(options.frozen ? { acceptanceChecks: [{ id: 'validation', description: 'Caller-owned invalid-input check', criterionIds: ['c1'], toolName: 'host.check', input: {}, expectedChecks: ['reject-invalid'], covers: [] }] } : {}) }
   agentId = runtime.createAgent({ goal: 'Create module and reject invalid input', program, initialGlobal: { taskRecord: record } }).agentId
   try {
     const outcome = await runtime.start(agentId).outcome()
@@ -64,36 +64,22 @@ it('runs an old caller label through the current recovery policy', async () => {
   expect(result.plans).toBe(2)
 })
 
-it('stops a repeated final failure instead of indefinitely adding correction plans', async () => {
-  const result = await runReview({ repeated: true })
+it.each([false, true])('stops repeated final failures on unchanged evidence (vary wording=%s)', async changing => {
+  const result = await runReview(changing ? { changing: true } : { repeated: true })
   expect(result.outcome.status).toBe('incomplete')
-  expect(result.plans).toBe(8)
-  expect(result.finals).toBe(7)
-  expect(result.calls).toBe(40)
-  expect(result.controller.goalRecoveries).toBe(7)
+  expect(result.outcome.criteria[0].status).toBe('not_met')
+  expect(result.plans).toBe(3)
+  expect(result.finals).toBe(3)
+  expect(result.calls).toBe(15)
+  expect(result.controller.goalRecoveries).toBe(2)
   expect(result.controller.budgetStopped).toBeUndefined()
-  expect(result.controller.actualBudget).toMatchObject({ limit: 96, used: 40, workAllowed: true })
-  expect(result.controller.reliability.cycles.c1).toMatchObject({ noProgress: 12, phase: 'blocked' })
+  expect(result.controller.actualBudget).toMatchObject({ limit: 96, used: 15, workAllowed: true })
+  expect(result.controller.reliability.cycles.c1.noProgress).toBe(2)
   expect(result.controller.reliability.cycles.c1.seen).toHaveLength(2)
-  expect(result.controller.tasks.at(-1)).toMatchObject({ status: 'blocked', stopReason: 'NO_PROGRESS' })
-  expect(result.writes).toEqual(['module.mjs', ...Array<string>(7).fill('correction-2.mjs')])
-  expect(result.controller.recoveryAttempts.map((attempt: any) => attempt.failures[0].reason)).toEqual(Array<string>(7).fill('Missing input validation'))
-})
-
-it('continues changing final failures beyond three attempts within the durable budget', async () => {
-  const result = await runReview({ changing: true })
-  expect(result.outcome.status).toBe('incomplete')
-  expect(result.controller.goalRecoveries, JSON.stringify(result)).toBeGreaterThan(3)
-  expect(result.plans).toBe(8)
-  expect(result.finals).toBe(7)
-  expect(result.calls).toBe(40)
-  expect(result.controller.budgetStopped).toBeUndefined()
-  expect(result.controller.actualBudget).toMatchObject({ limit: 96, used: 40, workAllowed: true })
-  expect(result.controller.reliability.cycles.c1).toMatchObject({ noProgress: 12, phase: 'blocked' })
-  expect(result.controller.reliability.cycles.c1.seen).toHaveLength(2)
-  expect(result.controller.tasks.at(-1)).toMatchObject({ status: 'blocked', stopReason: 'NO_PROGRESS' })
-  expect(result.writes).toEqual(['module.mjs', ...Array<string>(7).fill('correction-2.mjs')])
-  expect(result.controller.recoveryAttempts.map((attempt: any) => attempt.failures[0].reason)).toEqual(Array.from({ length: 7 }, (_, i) => `Missing input validation ${i + 1}`))
+  expect(result.controller.recoveryDecisions).toMatchObject({ 'replan-scope': 2, 'stop-no-progress': 1 })
+  expect(result.writes).toEqual(['module.mjs', 'correction-2.mjs', 'correction-2.mjs'])
+  expect(result.controller.recoveryAttempts.map((attempt: any) => attempt.failures[0].reason)).toEqual(
+    [1, 2].map(i => changing ? `Missing input validation ${i}` : 'Missing input validation'))
 })
 
 it.each([
@@ -122,4 +108,31 @@ it('repairs a failed frozen assertion even when the final model optimistically p
   expect(result.outcome.status, JSON.stringify(result)).toBe('accepted')
   expect(result.plans).toBe(2)
   expect(result.controller.acceptanceResults[0].status).toBe('passed')
+})
+
+
+it('repairs a missing explanation with the same evidence without planning or writing again', async () => {
+  const r=await runReview({replyOnly:true,reason:'[missing_delivery] explain the invalid input policy'})
+  expect(r.outcome.status).toBe('accepted')
+  expect(r.finals).toBe(2)
+  expect(r.plans).toBe(1)
+  expect(r.writes).toEqual(['module.mjs'])
+  expect(r.controller.recoveryDecisions['repair-answer']).toBe(1)
+})
+
+it('retains unavailable optional coverage but blocks missing required validation',async()=>{
+  const ok=await runReview({untested:'build',verdict:'passed'})
+  expect(ok.outcome.status).toBe('accepted')
+  expect(ok.controller.tasks[0].untested).toEqual(['build'])
+  const blocked=await runReview({untested:'build',verdict:'passed',objective:'Create module and run the build'})
+  expect(blocked.outcome.status).not.toBe('accepted')
+  expect(blocked.writes).toEqual(['module.mjs'])
+  expect(blocked.plans).toBe(1)
+})
+
+it('stops on uncertainty rather than using a different writer',async()=>{
+  const r=await runReview({reason:'[uncertain_effect] reconcile the original request'})
+  expect(r.outcome.status).not.toBe('accepted')
+  expect(r.plans).toBe(1)
+  expect(r.writes).toEqual(['module.mjs'])
 })

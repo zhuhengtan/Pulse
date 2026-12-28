@@ -16,6 +16,7 @@ export type ClaimAssessment = z.infer<typeof claimAssessmentSchema>
 export type SourceClaimAudit = z.infer<typeof sourceClaimAuditSchema>
 export const claimBatchSize = 8
 const absolute = /\b(?:always|never|every|all|any|none|only|no)\b|绝不|从不|永远|始终|一律|任何|所有|全部|只会|不会|不产生|没有/iu
+const quantitative = /(?:\b(?:19|20)\d{2}\b|(?:19|20)\d{2}年|\d+(?:\.\d+)?\s*(?:%|％|亿元|万元|美元|人民币|million\b|billion\b)|(?:营收|利润|增长|下降|同比|售价|价格|revenue|profit|price)\D{0,12}\d)/iu
 const normalize = (text: string) => text.replace(/\s+/gu, ' ').trim()
 
 /** Select assertions mechanically, including statements labelled as summaries. */
@@ -26,7 +27,8 @@ export function sourceClaims(deliveries: Array<{ ref: string; text: string; path
     for (const raw of delivery.text.split('\n')) {
       const marker = /^\s*(`{3,}|~{3,})/.exec(raw)?.[1]
       if (marker) { fence = fence ? undefined : marker[0]; continue }
-      if (fence || !absolute.test(raw)) continue
+      const prose = raw.replace(/https?:\/\/\S+/g, '')
+      if (fence || !(absolute.test(raw) || quantitative.test(prose))) continue
       const text = raw.replace(/^\s*>\s?/, '').trim()
       if (text.length > 1800 || targets.length >= 96) return { targets, error: 'SOURCE_CLAIM_COVERAGE_INSUFFICIENT: assertion coverage exceeds the bounded audit; no acceptance from a partial list.' }
       targets.push({ id: `claim-${targets.length + 1}`, text, deliveryRef: delivery.ref, ...(delivery.path ? { path: delivery.path } : {}), ...(delivery.hash ? { hash: delivery.hash } : {}) })

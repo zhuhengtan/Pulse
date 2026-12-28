@@ -2,6 +2,20 @@
 
 This file records Pulse release notes in English and is the source for `pulse --version` highlights. See [CHANGELOG.md](CHANGELOG.md) for Chinese. Historical entries are reconstructed from Git tags and commits; early releases use high-level summaries.
 
+## [0.14.0] - 2026-12-28
+
+### Added
+
+- Search settings by name or keyword and see compatible component versions, progress and rollback actions in Software Update.
+- Start continuous voice conversations with live captions and interruptible playback, and grant dictation access to individual paired devices.
+- Explore project structure, dependencies and affected files on demand, page through large searches and inspect cache reads and estimated costs by task phase.
+
+### Fixed
+
+- Improve follow-up instructions, handoffs, recovery and independent review to reduce redundant planning and retain conclusions and outstanding checks.
+- Improve prompt prefix reuse and structured output compatibility, and handle null fields in streaming responses.
+- Fix terminal text selection, file diff rendering and truncated spreadsheet previews.
+
 ## [0.13.0] - 2026-11-11
 
 ### Added

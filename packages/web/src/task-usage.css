@@ -1,0 +1,10 @@
+.task-usage { min-width:0; border:1px solid var(--line); border-radius:12px; padding:0 14px; color:var(--ink); font-size:.875rem; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+.task-usage summary { cursor:pointer; line-height:1.45; padding:10px 0; font-weight:550 }
+.task-usage details { border-top:1px solid var(--line) }
+.task-usage details details { margin-inline-start:12px }
+.task-usage summary span+span { margin-left:1em; color:var(--muted) }
+.task-usage progress { width:100%; height:7px; accent-color:var(--accent,#178154) }
+.task-usage .usage-figures,.task-usage .usage-numbers { display:grid; gap:8px; margin:10px 0; grid-template-columns:repeat(auto-fit,minmax(min(100%,118px),1fr)); font-size:.8125rem; color:var(--muted) }
+.task-usage strong { display:block; color:var(--ink); font-size:1.05rem; margin-top:3px }
+.task-usage small { display:block; margin-bottom:12px; color:var(--muted) }
+@media (max-width:600px) { .task-usage summary { min-height:44px } .task-usage { padding:0 10px } }

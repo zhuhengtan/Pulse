@@ -11,7 +11,7 @@ export async function takeOverCurrentController(backend: RuntimePersistenceBacke
   if (!original) return false
   const snapshot = original.snapshotBodies === 'external' && backend.snapshotStore ? await hydrateRuntimeSnapshotBodies(original, backend.snapshotStore) : original
   const restored = importRuntimePersistence(snapshot)
-  const current = programs.find(program => program.id === 'pulse.assistant' && program.version === '58') ?? programs.find(program => program.id === 'pulse.assistant' && program.version === '57')
+  const current = programs.find(program => program.id === 'pulse.assistant' && program.version === '61') ?? programs.find(program => program.id === 'pulse.assistant' && program.version === '60') ?? programs.find(program => program.id === 'pulse.assistant' && program.version === '59') ?? programs.find(program => program.id === 'pulse.assistant' && program.version === '58') ?? programs.find(program => program.id === 'pulse.assistant' && program.version === '57')
   const changed = contentHash(snapshot.compatibility?.fingerprints ?? null) !== contentHash(fingerprints)
   let rebound = changed
   const reboundLanes = new Set<string>()

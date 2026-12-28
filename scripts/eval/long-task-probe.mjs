@@ -1,4 +1,5 @@
-import { cp, mkdir, readFile, writeFile, symlink, access } from 'node:fs/promises'
+import { prepareEvaluationSupport } from './long-task-support.mjs'
+import { cp, mkdir, readFile, writeFile, access } from 'node:fs/promises'
 import { join, resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
@@ -15,12 +16,7 @@ export async function probeRunnerIntegration(workspace, destination, { signal } 
   await cp(workspace, staged, { recursive: true, filter: path => !['node_modules', '.git', '.pulse', '.pulse-dev', 'dist', 'web-dist'].includes(path.split('/').at(-1)) })
   // Candidate changes cannot replace the independent artifact grader.
   await cp(join(root, 'scripts/eval/grade.mjs'), join(staged, 'scripts/eval/grade.mjs'))
-  await symlink(join(root, 'node_modules'), join(staged, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
-  for (const name of ['runtime', 'adapters', 'server', 'tool-sdk']) {
-    await mkdir(join(staged, 'packages', name), { recursive: true })
-    await cp(join(root, 'packages', name, 'dist'), join(staged, 'packages', name, 'dist'), { recursive: true })
-    await symlink(join(root, 'packages', name, 'node_modules'), join(staged, 'packages', name, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
-  }
+  await prepareEvaluationSupport(staged)
   const dataset = JSON.parse(await readFile(join(staged, 'evals/tasks.v1.json'), 'utf8'))
   for (const task of dataset.tasks) { task.scoring = { method: 'artifact', maxPoints: 1, checks: [{ type: 'fileExists', path: 'result.txt', points: 1 }] }; task.sideEffects.network = false }
   await writeFile(join(destination, 'dataset.json'), JSON.stringify(dataset))

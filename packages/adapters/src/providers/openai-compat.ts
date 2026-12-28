@@ -1,3 +1,4 @@
+import { officialOpenAI, prepareOpenAIOutput } from './openai-schema.js'
 import { reasoningRequestError, rejectedReasoningParameter, resolveReasoningSupport } from './reasoning-effort.js'
 import { RequestDiagnostics } from './request-diagnostics.js'
 import type { JsonValue, LLMRequestProjection, LLMResult } from '@hunterzhu/pulse-runtime'
@@ -37,9 +38,12 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
     const provider = this.config.provider, model = canonical.model ?? ''
     if (strict && !resolveReasoningSupport(provider, model, params.supportedReasoningEfforts).levels.includes(effort)) throw reasoningRequestError(provider, model, effort)
     const baseCapability = resolveModelCapability(canonical.model, this.config.provider, this.config.capabilityProfile ?? (this.config.remote && this.config.provider === 'ollama' ? { structuredOutput: 'unsupported' } : undefined), this.baseURL)
-    const capability = strict ? { ...baseCapability, reasoning: 'effort_param' as const } : baseCapability
+    const capability = prepareOpenAIOutput(canonical, strict ? { ...baseCapability, reasoning: 'effort_param' as const } : baseCapability, provider, this.config.baseURL)
     const { request: adapted } = adaptCanonicalRequest(canonical, capability, this.probe, toolNameAliases, strict)
     const sentReasoning = Boolean(adapted.reasoning?.effort)
+    if (officialOpenAI(provider, this.baseURL) && model === 'gpt-6.2-sol' && adapted.tools?.length && sentReasoning && effort !== 'none') {
+      throw Object.assign(new Error('当前模型无法在 Chat Completions 下同时使用工具和推理参数，请在服务商设置切换至 Responses API。'), { code: 'PROVIDER_PROTOCOL_INCOMPATIBLE', retryable: false })
+    }
     const body = toOpenAIPayload(adapted, capability, provider)
     if (strict && provider === 'deepseek') {
       body.thinking = { type: effort === 'none' ? 'disabled' : 'enabled' }
@@ -50,7 +54,8 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
       body.reasoning = { effort }
       body.provider = { require_parameters: true }
     }
-    params.onRequest?.(this.diagnostics.measure(params.connectionKey ?? 'direct', body))
+    params.onRequest?.({ ...this.diagnostics.measure(params.connectionKey ?? 'direct', body),
+      apiMode: 'chat-completions', outputMode: adapted.structuredOutput?.mode ?? (params.outputSchema === undefined ? 'text' : 'local') })
 
     try {
       const response = await fetch(`${this.baseURL.replace(/\/$/, '')}/chat/completions`, { method: 'POST', signal: params.signal, headers: { 'content-type': 'application/json', ...(this.config.apiKey ? { authorization: `Bearer ${this.config.apiKey}` } : {}), ...(this.config.extraHeaders ?? {}) }, body: JSON.stringify(body) })

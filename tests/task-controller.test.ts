@@ -303,7 +303,7 @@ describe('Host task controller', () => {
   })
 
   it('uses one current controller for the default and obsolete caller labels', () => {
-    for (const version of [undefined, '6', '13', '38', '56', '57']) expect(buildTaskControllerProgram({ system: 'test', ...(version ? { version } : {}), toolNames: [], approvalMode: 'auto', maxTurns: 8 }).version).toBe('58')
+    for (const version of [undefined, '6', '13', '38', '56', '57']) expect(buildTaskControllerProgram({ system: 'test', ...(version ? { version } : {}), toolNames: [], approvalMode: 'auto', maxTurns: 8 }).version).toBe('60')
   })
 
   it('interprets an obsolete caller label through current delivery lanes', async () => {

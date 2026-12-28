@@ -27,7 +27,9 @@ function banner(color: boolean): string {
 
 export function formatVersionOutput(version: string, options: PresentationOptions = {}): string {
   const color = options.color === true
-  const highlights = releaseHighlights[version]
+  const highlights = Object.prototype.hasOwnProperty.call(releaseHighlights, version)
+    ? releaseHighlights[version]
+    : undefined
   const lines = [
     banner(color),
     '',

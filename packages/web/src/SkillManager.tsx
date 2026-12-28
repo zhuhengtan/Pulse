@@ -1,3 +1,5 @@
+import { SettingsDrawer } from './SettingsKit.js'
+import { Icon } from './Icon.js'
 import { useEffect, useState } from 'react'
 import { apiJson, jsonRequest, ApiError, type PulseWebTransport } from './transport.js'
 import { PulseButton, PulseInput, usePulseDialogs } from './PulseControls.js'
@@ -47,10 +49,10 @@ export function SkillManager({ transport, configVersion, blocked, onChanged }: {
     {tab === 'market' ? <>
       <form className="skill-search" onSubmit={event => { event.preventDefault(); void run(async () => { const value = await apiJson<{ skills: SearchResult[] }>(transport, `/api/skill-marketplace/search?q=${encodeURIComponent(query)}`); setResults(value.skills); setSearched(true) }) }}><PulseInput aria-label="搜索技能" placeholder="搜索技能，例如 react、testing" value={query} onChange={event => setQuery(event.target.value)} /><PulseButton type="submit" disabled={busy || query.trim().length < 2}>搜索</PulseButton></form>
       <form className="skill-search" onSubmit={event => { event.preventDefault(); void run(() => inspect(source)) }}><PulseInput aria-label="GitHub 技能仓库地址" placeholder="GitHub 仓库地址或 owner/repo@skill" value={source} onChange={event => setSource(event.target.value)} /><PulseButton type="submit" disabled={busy || !source.trim()}>查看仓库</PulseButton></form>
-      <div className="skill-list">{results.map(item => <article key={item.id}><div><strong>{item.name}</strong><small>{item.source} · {item.installs.toLocaleString()} 次安装</small></div><PulseButton disabled={busy} onClick={() => void run(() => inspect(`${item.source}@${item.id.split('/').pop()}`))}>查看详情</PulseButton></article>)}{searched && !results.length && <p>没有搜索结果，可尝试其他关键词或直接填写仓库地址。</p>}</div>
+      <div className="skill-list">{results.map(item => <article key={item.id}><div><strong><Icon name="tool" size={15}/> {item.name}</strong><small>{item.source} · {item.installs.toLocaleString()} 次安装</small></div><PulseButton disabled={busy} onClick={() => void run(() => inspect(`${item.source}@${item.id.split('/').pop()}`))}>查看详情</PulseButton></article>)}{searched && !results.length && <p>没有搜索结果，可尝试其他关键词或直接填写仓库地址。</p>}</div>
     </> : <>
       <div className="skill-update-toolbar"><p>技能以来源 commit 标识版本，按安装时的分支或标签检查；内置技能随后台更新。</p><PulseButton disabled={busy || !installed.some(item => item.origin)} onClick={() => void run(() => checkUpdates())}>检查技能更新</PulseButton></div>
-      <div className="skill-list">{installed.map(item => <article key={item.name}><div><strong>/{item.name} {item.builtin && <span className="skill-badge">内置</span>}{item.update?.status === 'available' && <span className="skill-badge">有更新</span>}</strong><p>{item.description}</p>
+      <div className="skill-list">{installed.map(item => <article key={item.name}><div><strong><Icon name="tool" size={15}/> /{item.name} {item.builtin && <span className="skill-badge">内置</span>}{item.update?.status === 'available' && <span className="skill-badge">有更新</span>}</strong><p>{item.description}</p>
         <small>{item.origin?.repository}{item.modified ? ' · 有本地修改，禁止覆盖' : ''}</small>
         <small>当前版本：{item.builtin ? `${item.version ?? '内置版'}（随后台更新）` : <code title={item.version ?? item.origin?.commit}>{(item.version ?? item.origin?.commit)?.slice(0, 12) ?? '未声明'}</code>}</small>
         {item.origin ? <><small>最新版本：{item.update?.latestCommit ? <code title={item.update.latestCommit}>{item.update.latestCommit.slice(0, 12)}</code> : '尚未检查'}{item.update?.status === 'current' && ' · 内容已是最新'}</small>{item.update?.checkedAt && <small>检查时间：{new Date(item.update.checkedAt).toLocaleString()}</small>}{item.update?.status === 'error' && <p role="alert">{message(new ApiError(400, item.update.error ?? '检查失败'))}</p>}</> : !item.builtin && <small>本地安装，未关联市场来源。</small>}
@@ -60,12 +62,14 @@ export function SkillManager({ transport, configVersion, blocked, onChanged }: {
         <PulseButton className="settings-danger" disabled={busy || item.modified} onClick={() => void run(async () => { if (await dialogs.confirm(`卸载技能 ${item.name}？`)) await mutate('uninstall', { name: item.name }) })}>卸载</PulseButton></>}</div></article>)}</div>
     </>}
     {busy && <p role="status">正在处理…</p>}
+    <SettingsDrawer open={details.length > 0} title={preview ? '安装前检查' : '技能详情'} onClose={() => {setPreview(undefined); setDetails([])}}>
+      {error && <p role="alert">{error}</p>}
     {details.map(detail => <article className="skill-detail" key={detail.name + (detail.origin?.directory ?? '')}><header><div><h3>{detail.name}</h3><p>{detail.description}</p></div>{preview && !detail.builtin && <PulseButton className="settings-primary" disabled={busy || blocked || installed.some(item => item.name === detail.name)} onClick={() => void run(() => mutate('install', { previewId: preview, name: detail.name, directory: detail.origin?.directory ?? '' }))}>{installed.some(item => item.name === detail.name) ? '已安装' : '安装并启用'}</PulseButton>}</header>
       {detail.origin && <p className="skill-origin">{detail.origin.repository} / {detail.origin.directory || '.'}<br/>版本：{detail.origin.commit}</p>}
       {detail.compatibility && <p>环境要求：{detail.compatibility}</p>}{detail.license && <p>许可：{detail.license}</p>}{detail.warnings.map((warning, i) => <p className="settings-alert" key={i}>{warning}</p>)}
       <details><summary>附带文件（{detail.files.length}）</summary><ul>{detail.files.map(file => <li key={file.path}><code>{file.path}</code> · {file.bytes.toLocaleString()} B</li>)}</ul></details>
       <details><summary>技能正文</summary><pre>{detail.content}</pre></details>
       <p className="skill-hint">安装只保存文件。使用脚本时沿用任务审批和沙箱；依赖由实际任务检查，执行失败会显示在对应工具结果中。</p>
-    </article>)}
+    </article>)}</SettingsDrawer>
   </section>
 }

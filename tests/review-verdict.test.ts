@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { ResultMeta } from '@hunterzhu/pulse-runtime'
-import { currentProcessEvidence, successfulReviewEvidence, planVerdict } from '../packages/server/src/review-verdict.js'
+import { completedSearchPages, currentProcessEvidence, successfulReviewEvidence, planVerdict } from '../packages/server/src/review-verdict.js'
 import { retainPlanFindings, unavailablePlanReview, type PlanReview } from '../packages/server/src/plan-consistency.js'
 import { presentRun, runCompletion } from '../packages/server/src/run-presentation.js'
 
@@ -47,4 +47,28 @@ it('shows unavailable verification separately from failed code and never accepts
   expect(presentRun({ state: 'succeeded', completion }).label).toContain('复核暂不可用')
   expect(presentRun({ state: 'succeeded', completion: runCompletion({ status: 'succeeded', taskOutcome: { status: 'incomplete', reviewStatus: 'needs_work' } }) }).state).toBe('incomplete')
   expect(presentRun({ state: 'succeeded' }).state).toBe('unverifiable')
+})
+
+it('requires an unbroken same-query native chain before citing a truncated search page', ()=>{
+  const records=[
+    {checked:20,visited:20,truncated:true,nextCursor:'first',reason:'visited',matches:[],skippedTotal:0},
+    {checked:40,visited:20,truncated:true,nextCursor:'second',reason:'visited',matches:[],skippedTotal:0},
+    {checked:42,visited:2,truncated:false,reason:null,matches:[],skippedTotal:0}
+  ]
+  let changed=false
+  const results={
+    meta:(id:string)=>({...meta,ref:id,toolName:'fs.search',toolArguments:{query:changed&&id==='2'?'another':'q',...(id==='0'?{}:{cursor:id==='1'?'first':'second'})}}),
+    read:(id:string)=>records[Number(id)]
+  }
+  const all=['0','1','2']
+  expect([...completedSearchPages([...all].reverse(),results)]).toEqual(all)
+  for(const missing of all)expect(completedSearchPages(all.filter(ref=>ref!==missing),results).size).toBe(0)
+  changed=true
+  expect(completedSearchPages(all,results).size).toBe(0)
+  changed=false
+  records[2]!.skippedTotal=1
+  expect(completedSearchPages(all,results).size).toBe(0)
+  records[2]!.skippedTotal=0
+  records[2]!.checked=43
+  expect(completedSearchPages(all,results).size).toBe(0)
 })

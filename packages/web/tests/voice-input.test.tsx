@@ -74,3 +74,32 @@ it('bounds slow recognition by stopping capture and draining every already queue
  await vi.waitFor(()=>expect(f.onPhase).toHaveBeenLastCalledWith('idle'))
  expect(f.onText.mock.calls.map(([value])=>value.segment)).toEqual([0,1,2]);expect(f.onError).toHaveBeenCalledWith(expect.stringContaining('识别速度较慢'))
 })
+it('offers keyboard dictation on insecure pages without asking for microphone access',async()=>{
+ vi.stubGlobal('isSecureContext',false)
+ const f=fixture()
+ await f.session.start()
+ expect(f.onError).toHaveBeenCalledWith(expect.stringContaining('系统键盘听写'))
+ expect(f.audio.getUserMedia).not.toHaveBeenCalled()
+ expect(f.request).not.toHaveBeenCalled()
+})
+it('uses the paired-only endpoint on HTTPS and releases capture on permission revocation', async()=>{
+ vi.useFakeTimers()
+ vi.stubGlobal('isSecureContext',true)
+ const f=fixture()
+ let granted=true
+ f.request.mockImplementation(async path=>{
+   if(path==='/api/voice/config'||!granted)return new Response(null,{status:403})
+   if(path==='/api/voice/dictation')return Response.json({allowed:true,text:'仅听写'})
+   throw Error('unexpected '+path)
+ })
+ await f.session.start()
+ expect(f.audio.getUserMedia).toHaveBeenCalledOnce()
+ f.audio.speech(5)
+ await vi.advanceTimersByTimeAsync(1)
+ expect(f.onText).toHaveBeenCalledWith({segment:0,text:'仅听写'})
+ granted=false
+ await vi.advanceTimersByTimeAsync(2000)
+ expect(f.audio.stop).toHaveBeenCalledOnce()
+ expect(f.onError).toHaveBeenCalledWith(expect.stringContaining('设备'))
+ expect(f.request.mock.calls.every(([p])=>p==='/api/voice/config'||p==='/api/voice/dictation')).toBe(true)
+})

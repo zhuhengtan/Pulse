@@ -1,6 +1,7 @@
 import { ContextLengthControl } from './ContextLengthControl.js'
 import { manualContextTokens, resolveContextTokens } from '@hunterzhu/pulse-server/model-settings'
-import { Drawer, InputNumber } from 'antd'
+import { SettingsDrawer } from './SettingsKit.js'
+import { InputNumber } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
 import { Modal } from 'antd'
 import type { DiscoveredModel, ProviderDiscovery, ProviderPreset, ProviderProbe } from '@hunterzhu/pulse-server/protocol'
@@ -146,6 +147,6 @@ export function ProviderWizard({ transport, version, config, providerId, onClose
     </fieldset>
   </>
   return providerId
-    ? <Drawer open title="编辑服务商" onClose={close} footer={actions} size={780} rootClassName="provider-wizard provider-wizard-drawer" mask={{ closable: false }} closable={busy !== 'connect'}>{content}</Drawer>
-    : <Modal open centered title="添加服务商" onCancel={close} footer={actions} width={780} className="provider-wizard" styles={{ body: { maxHeight: 'calc(100dvh - 240px)', overflowY: 'auto', paddingRight: 4 } }} mask={{ closable: false }} closable={busy !== 'connect'}>{content}</Modal>
+    ? <SettingsDrawer open title="编辑服务商" onClose={close} footer={actions} size={780} rootClassName="provider-wizard provider-wizard-drawer" mask={{ closable: false }} closable={busy !== 'connect'}>{content}</SettingsDrawer>
+    : <Modal rootClassName="sc-modal" open centered title="添加服务商" onCancel={close} footer={actions} width={780} className="provider-wizard" styles={{ body: { maxHeight: 'calc(100dvh - 240px)', overflowY: 'auto', paddingRight: 4 } }} mask={{ closable: false }} closable={busy !== 'connect'}>{content}</Modal>
 }

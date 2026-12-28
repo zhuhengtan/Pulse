@@ -62,3 +62,21 @@ it.each([9, 10, 11, 12, 13, 50])('reads all PDF text across %i-character windows
     expect(text).toBe(firstPageText + secondPageText)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+const formattedFirst = `--- Page 1 ---\n${firstPageText}`
+const formattedBoth = `${formattedFirst}\n\n--- Page 2 ---\n${secondPageText}`
+it.each([
+  [1, firstPageText.length], [1, 15], [1, formattedFirst.length - 1], [1, formattedFirst.length],
+  [2, formattedBoth.length - 1], [2, formattedBoth.length],
+])('PDF without a cursor counts headings and separators for %i page(s) at %i characters', async (endPage, maxChars) => {
+  const root = await mkdtemp(join(tmpdir(), 'pulse-pdf-formatted-'))
+  try {
+    await writeFile(join(root, 'two.pdf'), twoPagePdf())
+    const result = await readPdf(root, { path: 'two.pdf', startPage: 1, endPage, maxChars }, new AbortController().signal)
+    const full = endPage === 1 ? formattedFirst : formattedBoth
+    expect(result.text).toBe(full.slice(0, maxChars))
+    expect(result.truncated).toBe(maxChars < full.length)
+    expect(result).not.toHaveProperty('nextOffset')
+    expect(result).not.toHaveProperty('nextPage')
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

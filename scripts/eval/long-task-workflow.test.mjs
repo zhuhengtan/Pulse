@@ -17,12 +17,21 @@ const tool = (name, input) => ({ content: '', tool_calls: [{ id: 'fixture-call',
 test('actual supervisor cold-restarts the same Host at parenthesized hold/execute and defers without implementation (local fake provider)', async () => {
   const out = await mkdtemp(join(tmpdir(), 'pulse-grill-supervisor-'))
   const plan = '# Local scenario evaluation plan\n\n' + '逐例报告、汇总、矩阵、问题清单；保留文件；确认后才执行。\n'.repeat(80)
-  let story = 0, calls = 0
+  let story = 0, calls = 0, reviews = 0
   const server = createServer(async (request, response) => {
     let raw = ''; for await (const chunk of request) raw += chunk
     const body = JSON.parse(raw); calls++
     let message
-    if (JSON.stringify(body.messages).includes('Pulse safety reviewer')) message = { content: 'APPROVE' }
+    if (body.messages.some(m => m.role === 'system' && m.content.includes('Pulse whole-plan consistency reviewer'))) {
+      reviews++
+      const evidence = plan.split('\n')[0]
+      assert.ok(body.messages.some(m => m.content.includes(evidence)))
+      message = { content: JSON.stringify({
+        checks: ['dependencies','prerequisites','state','scope','validation'].map(area =>
+          ({ area, status: 'passed', reason: 'The saved document defers implementation.', evidence: [evidence] })),
+        nodes: [{ id: 'scope', requires: [], evidence }], issues: [],
+      }) }
+    } else if (JSON.stringify(body.messages).includes('Pulse safety reviewer')) message = { content: 'APPROVE' }
     else if (JSON.stringify(body.messages).includes('Summarize the older conversation')) message = { content: 'Existing plan preserved; v2 saved. Confirmed name choice v2. Final defer is pending. Do not repeat writes or the interview.' }
     else {
       story++
@@ -66,6 +75,7 @@ test('actual supervisor cold-restarts the same Host at parenthesized hold/execut
     assert.equal(grade.checks.every(row => row.passed), true, JSON.stringify(grade.checks))
     // This test must never dispatch the implementation continuation.
     assert.equal(story, 5)
+    assert.equal(reviews, 1)
   } finally { await new Promise(resolve => server.close(resolve)); await rm(out, { recursive: true, force: true }) }
 })
 

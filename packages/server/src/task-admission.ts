@@ -162,7 +162,9 @@ export class HostTaskAdmissionStore {
   /** Only after establishing this specific owner is gone. Never sweep other live owners at startup. */
   reconcileOwner(owner: string): AdmissionRecord[] {
     return this.transaction(state => {
-      const jobs = state.jobs.filter(job => job.ownerToken === owner && !terminal(job.status))
+      // Reopening the same orphan is not a state transition. Keep the
+      // operator's review token and any more specific quarantine reason.
+      const jobs = state.jobs.filter(job => job.ownerToken === owner && !terminal(job.status) && job.status !== 'quarantined')
       for (const job of jobs) { job.status = job.status === 'queued' ? 'interrupted' : 'quarantined'; job.reason = 'Owner unavailable; process closure unconfirmed'; job.updatedAt = Math.max(Date.now(), job.updatedAt + 1) }
       return jobs
     })

@@ -73,6 +73,21 @@ describe('H5 trace publication and cold restore', () => {
       const restarted = await server.start()
       const cold = await fetch(`http://127.0.0.1:${restarted.port}/api/runs/${runId}/trace`, { headers: { Cookie: cookie } }).then(response => response.json()) as { events: WebRunEvent[] }
       expect(cold.events.length).toBe(live.events.length)
+      const usageUrl = `http://127.0.0.1:${restarted.port}/api/runs/${runId}/usage`
+      const budget = join(dir,'conversations',conversation.id,'runs',runId,'model-budget.json')
+      const getUsage = () => fetch(usageUrl,{headers:{Cookie:cookie}})
+      expect((await fetch(usageUrl)).status).toBe(401)
+      await writeFile(budget,JSON.stringify({used:1,legacy:true}))
+      expect(await (await getUsage()).json()).toEqual({usage:null})
+      await writeFile(budget,JSON.stringify({used:1,usageRows:[{
+        phase:'planning',model:'private-model',inputTokens:40,cachedInputTokens:30,cacheWriteInputTokens:5,
+        outputTokens:9,rawPrompt:'private-text',authorization:'private-secret',
+      }]}))
+      const usageResponse=await getUsage()
+      expect(usageResponse.headers.get('cache-control')).toBe('no-store')
+      const details=await usageResponse.json()
+      expect(details).toMatchObject({usage:{calls:1,cacheHitRate:0.75,uncachedInputTokens:10}})
+      expect(JSON.stringify(details)).not.toMatch(/private-|requests|phaseUsage|modelUsage|laneUsage/)
       expect(JSON.stringify(cold)).not.toContain('legacy-secret')
       expect(cold.events.map(event => [event.timestamp, event.runStartedAt])).toEqual(live.events.map(event => [event.timestamp, event.runStartedAt]))
     } finally {

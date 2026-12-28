@@ -56,7 +56,16 @@ function indexAfterCellAtColumn(text: string, column: number): number {
   let index = 0
   for (const character of text) {
     const next = cells + width(character)
-    if (column < next) return index + character.length
+    if (column < next) {
+      index += character.length
+      // Keep trailing marks with the selected cell without changing its width.
+      while (index < text.length) {
+        const mark = String.fromCodePoint(text.codePointAt(index)!)
+        if (!/\p{Mark}/u.test(mark)) break
+        index += mark.length
+      }
+      return index
+    }
     cells = next
     index += character.length
   }

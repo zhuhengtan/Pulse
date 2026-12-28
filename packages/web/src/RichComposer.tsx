@@ -1,3 +1,5 @@
+import { PhoneOutlined } from '@ant-design/icons'
+import {startVoiceCall} from './VoicePanel.js'
 import type { AssistantContextReference } from '@hunterzhu/pulse-server/protocol'
 import { mentionLocation, parentMentionDirectory } from './fileMentions.js'
 import { AttachmentCards } from './AttachmentCards.js'
@@ -57,6 +59,7 @@ export interface RichComposerProps {
   submitting?: boolean | undefined
   running?: boolean | undefined
   stopping?: boolean | undefined
+  canCall?: boolean
   surfaceMode: 'chat' | 'work'
   projectId?: string | undefined
   transport: PulseWebTransport
@@ -241,6 +244,7 @@ export function RichComposer({
   submitting = false,
   running = false,
   stopping = false,
+  canCall,
   surfaceMode,
   projectId,
   transport,
@@ -699,9 +703,23 @@ export function RichComposer({
     },
   })
 
+  const voiceBefore=useRef<{document:JSONContent;markdown:string;from:number;to:number}|undefined>(undefined)
   const voiceAnchor = useRef<{segment?:number;from:number;to:number;prefix:string}>({from:1,to:1,prefix:''})
   const voiceInput = useHoldToTalk({enabled:surfaceMode==='chat',disabled:disabled || submitting || stopping,transport,
-    onBegin:()=>{const at=editor?.state.selection.to??1;voiceAnchor.current={from:at,to:at,prefix:''}},
+    onRollback:()=>{
+      const before=voiceBefore.current
+      if(!before||!editor||editor.isDestroyed)return
+      editor.commands.setContent(before.document,{emitUpdate:false})
+      editor.commands.setTextSelection({from:before.from,to:before.to})
+      setHasContent(Boolean(before.markdown.trim()))
+      onChange(d=>({...d,document:before.document,markdown:before.markdown,revision:d.revision+1}))
+    },
+    onBegin:()=>{
+      if(!editor)return
+      const {from,to}=editor.state.selection
+      voiceBefore.current={document:editor.getJSON(),markdown:value,from,to}
+      voiceAnchor.current={from:to,to,prefix:''}
+    },
     onText:value=>{
       if(!editor || editor.isDestroyed)return
       let anchor=voiceAnchor.current
@@ -754,7 +772,7 @@ export function RichComposer({
     >
       {sendError && <div role="alert">{sendError}</div>}
       {surfaceMode==='chat' && voiceInput.error && <div className="composer-voice-feedback" role="alert">{voiceInput.error}</div>}
-      {surfaceMode==='chat' && voiceInput.busy && <div className="composer-voice-feedback" role="status"><span className="composer-voice-dot"/>{voiceInput.phase==='preparing'?'正在准备麦克风…':voiceInput.phase==='recording'?'正在听写，松开结束 · Esc 取消':'正在转写最后一段…'}<PulseButton type="button" onClick={voiceInput.cancel} aria-label="取消语音输入">取消</PulseButton></div>}
+      {surfaceMode==='chat' && voiceInput.busy && <div className="composer-voice-feedback" role="status"><span className="composer-voice-dot"/>{voiceInput.phase==='preparing'?'正在准备麦克风…':voiceInput.phase==='recording'?<><span className="dictation-wave" aria-hidden="true">{[.25,.5,1,.65,.35,.8,.55,.28].map((height,i)=><i key={i} style={{height:4+height*Math.min(1,voiceInput.level*10)*16}}/>)}</span>正在听写<span className="dictation-cancel-hint">上滑取消</span></>:'正在转写最后一段…'}<PulseButton type="button" onClick={voiceInput.cancel} aria-label="取消语音输入">取消</PulseButton></div>}
       {draft.processing > 0 && <div role="status">正在处理附件…</div>}
       {/* Suggestions Menu */}
       {suggestionState && (
@@ -874,6 +892,7 @@ export function RichComposer({
         </div>
 
         <div className="composer-tools-right">
+          {surfaceMode==='chat' && canCall && <PulseButton type="button" aria-label="开始语音通话" title="开始语音通话" className="composer-tool-btn voice-call-button" disabled={disabled||voiceInput.busy} onClick={startVoiceCall}><PhoneOutlined/></PulseButton>}
           {surfaceMode==='chat' && <PulseButton type="button" className={`composer-tool-btn composer-voice-button ${voiceInput.busy?'is-active':''}`} aria-label="按住说话" aria-pressed={voiceInput.phase==='recording'} aria-describedby={`${composerId}-voice-hint`} title="长按输入框或按住此按钮说话，松开后保留文字草稿" disabled={disabled || submitting || stopping || voiceInput.phase==='transcribing'} onPointerDown={event=>voiceInput.pointerDown(event,true)} onKeyDown={voiceInput.onKeyDown} onKeyUp={voiceInput.onKeyUp} onContextMenu={voiceInput.onContextMenu}><Icon name="microphone" size={19}/></PulseButton>}
           {running && (
             <PulseButton
@@ -901,7 +920,7 @@ export function RichComposer({
           }}><button type="button" className="composer-send-menu" aria-label="发送方式" aria-haspopup="menu" aria-expanded={sendMenuOpen} disabled={!canSubmit}><Icon name="down" size={12}/></button></Dropdown>}
         </div>
       </div>
-      {surfaceMode==='chat' && <span id={`${composerId}-voice-hint`} className="composer-voice-hint">长按输入框听写 · 松开结束，确认后发送</span>}
+      {surfaceMode==='chat' && <span id={`${composerId}-voice-hint`} className="composer-voice-hint">{voiceInput.busy ? "松开后保留在输入框，确认后发送" : "长按输入框听写 · 松开结束，确认后发送"}</span>}
     </div>
   )
 }

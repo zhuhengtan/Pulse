@@ -1,12 +1,12 @@
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { FilesystemTool } from '@hunterzhu/pulse-adapters'
-import { captureCheck } from './check-receipt.js'
+import { packageManifestPaths } from './check-receipt.js'
 
 async function dependencyNames(root: string): Promise<Record<string, string[]>> {
-  const receipt = await captureCheck(root, root, 'node', ['--test'])
+  const paths = await packageManifestPaths(root)
   const files = new FilesystemTool(root), manifests: Record<string, string[]> = {}
-  for (const path of Object.keys(receipt.files).filter(path => /(?:^|[/\\])package\.json$/.test(path))) {
+  for (const path of paths) {
     const body = JSON.parse(await files.read(path)) as Record<string, unknown>
     manifests[path] = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].flatMap(group => Object.keys(body[group] ?? {}).map(name => `${group}:${name}`)).sort()
   }

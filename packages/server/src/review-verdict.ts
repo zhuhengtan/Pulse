@@ -62,3 +62,48 @@ export function successfulReviewEvidence(meta: ResultMeta | undefined, value: Js
   }
   return options.expectedFailure === true || (meta.toolExitCode ?? 0) === 0
 }
+
+/** Accept intermediate pages only with the complete cited chain of real
+ * native receipts. A cursor is single-use and bound to its lane and query by
+ * WorkspacePages. No partial/expired/depth-limited search can prove absence. */
+export function completedSearchPages(
+  refs: string[],
+  results: {meta(ref: string): ResultMeta | undefined; read(ref: string): JsonValue | undefined},
+): Set<string> {
+  const completed = new Set<string>()
+  type Page = { ref: string; query: string; before: number; after: number; next?: string }
+  const heads: Page[] = []
+  const links = new Map<string, Page | null>()
+  for (const ref of refs) {
+    const meta = results.meta(ref)
+    if (!meta || meta.effectKind !== 'tool' || meta.outcomeStatus !== 'succeeded' ||
+        (meta.toolName !== 'fs.search' && meta.toolName !== 'fs.glob')) continue
+    const args = record(meta.toolArguments)
+    const data = record(results.read(ref))
+    if (!args || !data || !Array.isArray(data.matches) || data.skippedTotal !== 0 ||
+        data.aborted || data.timedOut || data.sourceTruncated || data.error) continue
+    const { checked, visited, nextCursor, reason, truncated } = data
+    if (typeof checked !== 'number' || typeof visited !== 'number' || !Number.isSafeInteger(checked) ||
+        !Number.isSafeInteger(visited) || visited < 0 || checked < visited) continue
+    if (truncated === true) {
+      if (!['visited','results'].includes(String(reason)) || typeof nextCursor !== 'string' || !nextCursor) continue
+    } else if (truncated !== false || reason !== null || nextCursor !== undefined) continue
+    const {cursor,...params} = args
+    const page = {ref, query:JSON.stringify([meta.toolName,meta.privacy,Object.entries(params).sort(([a],[b])=>a<b?-1:a>b?1:0)]),
+      before:checked-visited,after:checked,...(typeof nextCursor==='string'?{next:nextCursor}:{})}
+    if (typeof cursor === 'string') links.set(cursor, links.has(cursor) ? null : page)
+    else if (cursor === undefined && page.before === 0 && page.next) heads.push(page)
+  }
+  for (const head of heads) {
+    let page = head
+    const chain = new Set([page.ref])
+    while (page.next) {
+      const next = links.get(page.next)
+      if (!next || next.before !== page.after || next.query !== head.query || chain.has(next.ref)) break
+      page = next
+      chain.add(next.ref)
+    }
+    if (!page.next) for (const ref of chain) completed.add(ref)
+  }
+  return completed
+}

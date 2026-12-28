@@ -1,3 +1,6 @@
+import { recordDecision } from '../task-controller/record-contract.js'
+export { explicitPersonalRecordAllowed } from '../task-controller/record-contract.js'
+import {credential,requiresBoundConfirmation} from '../action-confirmation.js'
 import { createHash, randomUUID } from 'node:crypto'
 import { link, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -86,15 +89,10 @@ export class PersonalJarvisQueue {
   private receipt(item: Item): Record<string, unknown> { return { externalId: item.externalId, status: item.status, ...(item.remoteId ? { sourceId: item.remoteId } : {}), ...(item.error ? { error: item.error } : {}), note: item.status === 'forgotten' ? 'Forgotten means this source was not kept. It is not active memory and will not be retried.' : 'Received means source accepted, not an active memory or approved preference.' } }
 }
 
-const explicitRecordIntent = /(?:记住|记录|记一下|保存.*(?:记忆|资料)|remember|record|save.*memor)/i
-const explicitRecordNegation = /(?:请勿|不用|不准|不能|不可|别再|不要|别|禁止|不必|无需|勿|do not|don't|never).{0,48}(?:记|record|remember|save)/i
-
-/** Explicit mode allows a record only when the complete current user text clearly asks for one. History is not consulted. Blank or negated text fails closed. */
-export function explicitPersonalRecordAllowed(userText: string): boolean {
-  if (!userText.trim()) return false
-  if (explicitRecordNegation.test(userText)) return false
-  return explicitRecordIntent.test(userText)
-}
+// Host preflight and the queue boundary use the same immutable per-run decision.
+// Keep semantic rejection distinct from a malformed SDK argument.
+const observationChecks = new WeakMap<ToolRegistry, (input:unknown) => void>()
+export function observationCheck(registry: ToolRegistry) { return observationChecks.get(registry) }
 
 export function registerPersonalJarvisTools(registry: ToolRegistry, client: JarvisClient, queue: PersonalJarvisQueue, config: PulseJarvisConfig | undefined, workspace: string, owner: string, userRequest: string): void {
   const register = <T extends z.ZodTypeAny>(name: string, description: string, input: T, execute: (value: z.infer<T>, context: import('@hunterzhu/pulse-tool-sdk').ToolContext) => Promise<unknown>, write = false) => registry.register(defineTool({ name, description, input, output: z.unknown(), sideEffectPolicy: write ? 'write' : 'read', retrySafety: write ? 'idempotent' : 'read_only', execute }))
@@ -106,8 +104,28 @@ export function registerPersonalJarvisTools(registry: ToolRegistry, client: Jarv
   register('jarvis.knowledge_search', 'Find source-backed prior discussions or documents; results are historical reference, not present-state proof.', z.object({ query: z.string().max(10000), topicId: z.string().max(200).optional(), keyword: z.string().max(80).optional(), limit: z.number().int().min(1).max(30).default(12), offset: z.number().int().min(0).default(0) }).strict(), value => client.searchKnowledge(value))
   register('jarvis.knowledge_get', 'Read bounded original evidence; continue using nextLine as offset and nextCharOffset as charOffset.', z.object({ id: z.string().min(1).max(200), offset: z.number().int().positive().default(1), charOffset: z.number().int().min(0).default(0), maxLines: z.number().int().min(1).max(100).default(40), maxChars: z.number().int().min(100).max(12000).default(4000) }).strict(), ({ id, ...value }) => client.getKnowledge(id, value))
   const explicit = config?.observationPolicy === 'explicit' || config?.observationPolicy === undefined && config?.autoCandidate === false
-  register('jarvis.observe', `Submit actual user statements or useful evidence, not an invented conclusion. Host assigns stable source identity. Source receipt is not active memory.${explicit ? ' Recording requires an explicit current-user request.' : ' Only record important changes.'}`, z.object({ content: z.string().min(1).max(100000), title: z.string().min(1).max(200).optional() }).strict(), async (value, context) => {
-    if (explicit && !explicitPersonalRecordAllowed(userRequest)) throw new Error('JARVIS_EXPLICIT_RECORD_REQUIRED')
-    return queue.submit(`${owner}:${context.effectId}:${context.toolCallId}`, value, workspace)
-  }, true)
+  const decision = recordDecision(userRequest)
+  const fields = z.object({ sensitive:z.boolean().optional(), content: z.string().min(1).max(100000), title: z.string().min(1).max(200).optional() }).strict()
+  const observation = fields.refine(value => {
+    if (decision.kind === 'deny') return false
+    const manual = requiresBoundConfirmation({name:'jarvis.observe', input:value})
+    // Automatic mode can propose other evidence for manual review only.
+    if (!explicit && manual) return true
+    return (manual || decision.direct) && decision.candidates.has(value.content.normalize('NFKC').trim()) &&
+      (!value.title || value.content.includes(value.title))
+  }, 'JARVIS_EXPLICIT_RECORD_REQUIRED')
+    .refine(value => !credential.test(value.content.normalize('NFKC')) && !credential.test((value.title??'').normalize('NFKC')), 'JARVIS_CREDENTIAL_FORBIDDEN')
+  const observe = defineTool({ name:'jarvis.observe', description: `Submit actual user statements or useful evidence, not an invented conclusion. Set sensitive=true for sensitive personal facts requiring human confirmation. Never submit credentials. Host assigns stable source identity. Source receipt is not active memory.${explicit ? ' Copy the exact payload of an explicit current-user request. No paraphrases.' : ' Only record important changes.'}`,
+    input:fields, output:z.unknown(), sideEffectPolicy:'write', retrySafety:'idempotent',
+    execute(raw, context) {
+      const value = observation.parse(raw)
+      const {sensitive:_sensitive,...entry}=value
+      return queue.submit(`${owner}:${context.effectId}:${context.toolCallId}`, entry, workspace)
+    }
+  })
+  registry.register(observe)
+  observationChecks.set(registry, input => {
+    const parsed = observation.safeParse(input)
+    if (!parsed.success) throw Object.assign(Error(parsed.error.issues[0]!.message), {code:'INVALID_TOOL_INPUT',retryable:false})
+  })
 }

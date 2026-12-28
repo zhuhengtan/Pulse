@@ -1,3 +1,4 @@
+import { SettingsDisclosure } from './SettingsKit.js'
 import { SceneSandbox } from './SceneSandbox.js'
 import { TerminalDiagnostics } from './TerminalDiagnostics.js'
 import { useEffect, useRef, useState } from 'react'
@@ -74,15 +75,17 @@ export function DeviceUseSettings({ transport, canManage }: { transport: PulseWe
     const secret = token; setToken('')
     await mutate('home-assistant', { baseUrl, homeId, token: secret, allowInsecureLocalHttp: insecure, ...(temperatureUnit ? { climateTemperatureUnit: temperatureUnit } : {}), entities: entities.split(/[\s,]+/).filter(Boolean).map(entityId => ({ entityId, writable: write && entityId.startsWith('light.') })) })
   }
-  return <>
-    <Card className="settings-card" title="Device Use">
+  const needsAttention = Boolean(status?.unresolvedCount || status?.blockingCount || status?.commands.some(item => ['accepted','sent','unknown'].includes(item.status)))
+  return <div className="sc-stack sc-device-use">
+    {needsAttention && <p className="settings-alert" >有设备命令需要核实，请查看命令与结果证据。不会自动重发。</p>}
+    <Card className="settings-card" title="设备接入">
       <p>设备接入默认关闭。先在模拟器验证，再连接自己的 Home Assistant。发现设备不代表纳管，纳管不代表允许控制。</p>
       <p><Tag>{!status ? '正在加载' : !status.enabled ? '已关闭' : !status.ready ? '等待本机凭据交接' : status.mode === 'simulator' ? '仅模拟器，无真实硬件' : '网关已配置，真实硬件尚未验收'}</Tag></p>
       <p>不支持开锁、关闭安防、危险加热等高风险动作。当前授权入口仅支持灯光开关和亮度。电脑休眠、深睡唤醒及真实语音硬件均未验收。</p>
       <div className="json-actions"><Button disabled={busy} onClick={() => void mutate('config', { enabled: true, mode: 'simulator' })}>启用模拟器</Button><Button disabled={busy || !status?.enabled} danger onClick={async () => { if (await dialogs.confirm('关闭 Device Use 并撤销当前控制授权？已发送的动作可能已经执行，关闭不等于物理停止。')) await mutate('config', { enabled: false, mode: status?.mode ?? 'simulator' }) }}>关闭并撤权</Button><Button disabled={busy} onClick={() => void load()}>刷新状态</Button><Button disabled={busy || !status?.ready} onClick={() => void mutate('discover', {})}>发现白名单设备</Button></div>
       {error && <p role="alert">{error}</p>}
     </Card>
-    <Card className="settings-card" title="Home Assistant 凭据交接">
+    <SettingsDisclosure label="Home Assistant 凭据交接" id="gateway">
       <p>请在自己的 Home Assistant 中手动准备令牌。不要把令牌贴进聊天或高级 JSON。此页只接受灯、传感器和只读空调的精确实体 ID，不扫描或授权整个家庭。</p>
       <label>网关地址<Input aria-label="HA 网关地址" placeholder="https://home.example.local" value={baseUrl} onChange={e => { haDraftEdited.current = true; setBaseUrl(e.target.value); setTemperatureUnit('') }} disabled={busy} /></label>
       <label>家庭标识<Input aria-label="家庭标识" value={homeId} onChange={e => { haDraftEdited.current = true; setHomeId(e.target.value); setTemperatureUnit('') }} disabled={busy} /></label>
@@ -95,7 +98,7 @@ export function DeviceUseSettings({ transport, canManage }: { transport: PulseWe
       <p><Checkbox checked={insecure} disabled={busy} onChange={e => setInsecure(e.target.checked)}>明确允许不加密的局域网 HTTP</Checkbox></p>
       <p><Checkbox checked={write} disabled={busy} onChange={e => setWrite(e.target.checked)}>为白名单灯开放可写能力（不会自动授权）</Checkbox></p>
       <Button disabled={busy || !token.trim() || !baseUrl || !entities.trim()} onClick={() => void connect()}>交接令牌并连接白名单</Button>
-    </Card>
+    </SettingsDisclosure>
     <Card className="settings-card" title="发现与纳管">
       {!status?.devices.length && <p>尚未发现设备。模拟器不是真实家庭，真实设备也不会自动连接。</p>}
       {status?.devices.map(device => <div key={device.deviceId} className="settings-card">
@@ -105,7 +108,7 @@ export function DeviceUseSettings({ transport, canManage }: { transport: PulseWe
         <Button disabled={busy} onClick={async () => { const roomId = await dialogs.prompt('设备房间标识', device.roomId); if (roomId === null) return; const alias = await dialogs.prompt('设备别名（多个用逗号分隔）', device.aliases.join(',')); if (alias === null) return; if (await dialogs.confirm(`纳管 ${device.name}（${device.deviceId}），房间 ${roomId}？这不会授权控制。`)) await mutate('enroll', { deviceId: device.deviceId, roomId, aliases: alias.split(/[,，]/).map(s => s.trim()).filter(Boolean) }) }}>纳管 / 编辑房间别名</Button>
       </div>)}
     </Card>
-    <Card className="settings-card" title="最小控制授权">
+    <Card data-setting="grants" className="settings-card" title="最小控制授权">
       <p>仅限已纳管灯具，可随时撤权。语音或聊天只使用已有授权，不能自行连接账号、授权设备或绕过审批。</p>
       <label>具体设备<Select aria-label="授权设备" style={{ width: '100%' }} value={grantDevice || undefined} onChange={value => { setGrantDevice(value ?? ''); setBrightness(false) }} options={(status?.devices ?? []).filter(d => d.enrolled && light(d)).map(d => ({ value: d.deviceId, label: `${d.name} (${d.deviceId})` }))} disabled={busy || !status?.ready} /></label>
       <p><Checkbox checked={power} onChange={e => setPower(e.target.checked)} disabled={busy}>开关</Checkbox> <Checkbox checked={brightness} onChange={e => setBrightness(e.target.checked)} disabled={busy || !selected?.capabilities.some(c => c.kind === 'brightness' && c.writable)}>亮度</Checkbox></p>
@@ -113,19 +116,19 @@ export function DeviceUseSettings({ transport, canManage }: { transport: PulseWe
       <p><Button disabled={busy || !selected || !power && !brightness} onClick={async () => { const actions = [...(power ? ['power'] : []), ...(brightness ? ['brightness'] : [])]; if (await dialogs.confirm(`允许本机 Pulse 控制 ${selected?.name}（${grantDevice}）：${actions.join('、')}，亮度不超过 ${maximum}%，有效 ${minutes} 分钟？不包含其他设备和高风险动作。`)) await mutate('grant', { deviceId: grantDevice, actions, brightnessMax: maximum, expiresInMinutes: minutes }) }}>确认具体范围并授权</Button></p>
       {status?.grants.map(grant => <p key={grant.authorizationRef}>{grant.deviceId}：{grant.actions.join('、')}，到期 {new Date(grant.expiresAt).toLocaleString()} <Button disabled={busy} danger onClick={() => void mutate('revoke', { authorizationRef: grant.authorizationRef })}>立即撤权</Button></p>)}
     </Card>
-    <Card className="settings-card" title="命令与结果证据">
+    <div style={{order:needsAttention ? -1 : undefined}}><SettingsDisclosure id="evidence" expanded={needsAttention} label="命令与结果证据" caption={(status?.commands.length ?? 0)+" 条"}>
       <p>已发送不等于已完成。结果不明时可逐条只读查询原命令与新鲜状态，不重发、不创建新命令，也不会自动连接网关。停止播报也不等于停止设备动作。</p>
       {status?.unresolvedCount !== undefined && <p>保留的未决命令：{status.unresolvedCount}。关闭设备接入或等待凭据交接不会清除这些结果。</p>}
       {status?.terminalHistoryTruncated && <p>仅显示最近 30 条已结束命令，所有未决命令都保留展示；后台审计记录未被删除。</p>}
       <p>人工处理须先关闭并撤权，再现场核实单个低风险灯具。处理后执行结果仍未知，只解除所选命令隔离；旧动作可能迟到。不会重发、重新连接或恢复授权。</p>{status?.blockingCount !== undefined && <p>仍阻断后续控制：{status.blockingCount}；已人工解除隔离但结果仍未知：{status.manuallyReleasedCount ?? 0}。</p>}<p>审计来源说明可信 Host 的执行入口，关联 ID 不证明用户身份，也不能替代审批。</p><p>HA 状态、更新时间和在线标记仅代表网关报告，不能证明设备实际执行。旧 HA 记录中的 observed 也不补作物理确认依据。</p>
       {!status?.commands.length && <p>暂无命令。启用并授权模拟灯后，可以对语音助手说“把模拟客厅灯亮度调到 30%”。</p>}
       {status?.commands.map(command => <p key={command.commandId}>{command.request.deviceId} · {commandLabels[command.status] ?? command.status} · {new Date(command.updatedAt).toLocaleString()}<br />命令 {command.commandId}{command.reason ? ` · ${command.reason}` : ''}<br />{command.audit ? command.audit.dispatch ? `执行前授权：${command.audit.dispatch.grant.actions.join('、')}，到期 ${new Date(command.audit.dispatch.grant.expiresAt).toLocaleString()}${command.audit.dispatch.grant.limits?.brightness ? `，亮度上限 ${command.audit.dispatch.grant.limits.brightness.max}%` : ''}。额外动作确认：${command.audit.dispatch.confirmation.required ? command.audit.dispatch.confirmation.verifiedByHost ? '可信 Host 已验证' : '未验证' : '此授权未要求'}。` : '未记录执行前授权通过证据，不能据此声称已经下发。' : '旧记录未采集授权快照，不补造历史。'}{['accepted', 'sent', 'unknown'].includes(command.status) && <><br /><Button disabled={busy} onClick={() => void mutate('reconcile', { commandId: command.commandId })}>只读查询原命令状态</Button></>}{command.status === 'unknown' && !command.manualDisposition && <><br /><Button disabled={busy || status.enabled} onClick={() => void manualRelease(command.commandId)}>逐条人工处理隔离</Button></>}{command.manualDisposition && <><br /><strong>已人工处理隔离，执行结果仍未知；没有恢复授权。</strong> {new Date(command.manualDisposition.at).toLocaleString()} · {command.manualDisposition.eventId}</>}{reconciliations[command.commandId] && <span role="status"><br />查询时间：{new Date(reconciliations[command.commandId]!.checkedAt).toLocaleString()}。{reconciliationLabels[reconciliations[command.commandId]!.outcome] ?? '结果仍未确定。保留原记录，没有重发命令。'}</span>}</p>)}
-    </Card>
+    </SettingsDisclosure></div>
     <Card className="settings-card" title="授权生命周期">
       <p>最近的授权与撤销事件（共 {status?.permissionEventCount ?? 0} 条）。撤权不抹去既有命令的当时授权范围；旧记录没有审计数据时不补造。</p>
       {status?.permissionEvents?.map(event => <p key={event.eventId}>{new Date(event.at).toLocaleString()} · {event.action === 'grant' ? '发放授权' : '撤销授权'} · {event.grant.deviceId} · {event.grant.actions.join('、')}</p>)}
     </Card>
     <TerminalDiagnostics transport={transport} canManage={canManage} />
     <SceneSandbox transport={transport} canManage={canManage} />
-  </>
+  </div>
 }

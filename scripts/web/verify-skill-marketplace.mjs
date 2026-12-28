@@ -34,8 +34,9 @@ try {
   }
   page.on('pageerror', error => errors.push(error.message))
   await page.goto(base + '/settings/versions')
+  await page.locator('#versions > summary').click()
   await page.getByText('@hunterzhu/pulse-data', { exact: true }).waitFor()
-  await page.getByRole('article', { name: 'Web / H5 界面' }).waitFor()
+  await page.locator('.uc-row > summary').filter({ hasText: '用户界面' }).waitFor()
   await page.screenshot({ path: out + '/00-component-versions.png' }); checks.push('dedicated Pulse component versions page')
   await page.goto(base + '/settings/tools')
   await page.getByRole('button', { name: '已安装', exact: true }).click()

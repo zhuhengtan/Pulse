@@ -1,5 +1,31 @@
 // Generated from CHANGELOG.md and CHANGELOG.en.md by scripts/release/sync-cli-highlights.mjs. Do not edit manually.
 export const releaseHighlights: Record<string, Array<{ zh: string; en: string }>> = {
+  "0.14.0": [
+    {
+      "zh": "设置中心支持按名称和关键词查找选项，软件更新页集中显示各组件的兼容版本、更新进度和回退操作。",
+      "en": "Search settings by name or keyword and see compatible component versions, progress and rollback actions in Software Update."
+    },
+    {
+      "zh": "新增连续语音对话、实时字幕与打断播报，支持为已配对设备单独授权听写。",
+      "en": "Start continuous voice conversations with live captions and interruptible playback, and grant dictation access to individual paired devices."
+    },
+    {
+      "zh": "工作任务可按需查询项目结构、依赖和影响范围，分页检索大型目录，并在任务用量中查看各阶段的缓存读取和估算费用。",
+      "en": "Explore project structure, dependencies and affected files on demand, page through large searches and inspect cache reads and estimated costs by task phase."
+    },
+    {
+      "zh": "改进补充要求、跨阶段交接、任务恢复和独立复核，减少重复规划，保留交付结论及未验证事项。",
+      "en": "Improve follow-up instructions, handoffs, recovery and independent review to reduce redundant planning and retain conclusions and outstanding checks."
+    },
+    {
+      "zh": "改善模型请求的公共前缀复用及结构化输出兼容性，修复流式响应中空字段的处理。",
+      "en": "Improve prompt prefix reuse and structured output compatibility, and handle null fields in streaming responses."
+    },
+    {
+      "zh": "修复终端文本选择、文件差异展示和电子表格预览截断等问题。",
+      "en": "Fix terminal text selection, file diff rendering and truncated spreadsheet previews."
+    }
+  ],
   "0.13.0": [
     {
       "zh": "桌面新增常驻托盘、未读通知、按住说话和可选本地语音识别与播报，并支持选择扬声器输出。",

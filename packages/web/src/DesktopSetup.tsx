@@ -1,3 +1,4 @@
+import { SettingsDisclosure } from './SettingsKit.js'
 import { useEffect, useState, type ReactNode } from 'react'
 import { Button, Spin, Tag } from 'antd'
 import { useNavigate } from 'react-router'
@@ -63,7 +64,7 @@ export function DesktopEnvironment({ transport, welcome = false, onContinue, onC
   }
   const preparing = !status || ['preparing', 'starting'].includes(status.phase)
   return <section className={welcome ? 'desktop-welcome-card' : 'settings-card desktop-environment'}>
-    <div className="desktop-setup-intro"><div className="desktop-setup-mark"><PulseBrand variant="app" /></div><div><h2>{welcome ? '欢迎使用 Pulse' : '桌面环境'}</h2><p>{preparing ? '正在准备运行环境，首次启动可能需要一点时间。' : status?.phase === 'error' ? '环境准备尚未完成，可在这里修复或更换数据目录。' : '运行环境已准备完成。'}</p></div></div>
+    <div className="desktop-setup-intro"><div className="desktop-setup-mark"><PulseBrand variant="app" /></div><div><h2>{welcome ? '欢迎使用 Pulse' : status?.phase === 'ready' ? '桌面环境已就绪' : preparing ? '正在准备环境' : '检查桌面环境'}</h2><p>{preparing ? '正在准备运行环境，首次启动可能需要一点时间。' : status?.phase === 'error' ? '环境准备尚未完成，可在这里修复或更换数据目录。' : '运行环境已准备完成。'}</p></div></div>
     {!status && !error && <div role="status"><Spin/> 正在检查安装状态…</div>}
     {status?.development && <p className="desktop-setup-note">开发预览使用仓库运行环境，不会注册系统命令或修改终端配置。</p>}
     {status?.version && <p className="desktop-setup-version">运行版本：{status.version}</p>}
@@ -72,11 +73,11 @@ export function DesktopEnvironment({ transport, welcome = false, onContinue, onC
     {status?.cli?.conflict && <p className="desktop-setup-note">已有其他 pulse 命令，已保留。桌面版命令可通过完整路径调用：<code>{status.cli.path}</code></p>}
     {status?.cli && !status.cli.conflict && <p className="desktop-setup-note">请打开一个新终端，运行 <code>pulse --version</code> 检查命令。已打开的终端需要重新打开。</p>}
     {status?.path?.ready === false && status.cli && <p className="desktop-setup-note">你也可以直接运行：<code>{status.cli.path} --version</code></p>}
-    {!welcome && status?.configPath && <div className="desktop-setup-paths"><span>配置文件 <code>{status.configPath}</code></span><span>聊天数据 <code>{status.dataDirectory}</code></span></div>}
+    {!welcome && status?.configPath && <SettingsDisclosure label="配置与数据路径" id="paths"><div className="desktop-setup-paths"><span>配置文件 <code>{status.configPath}</code></span><span>聊天数据 <code>{status.dataDirectory}</code></span></div></SettingsDisclosure>}
     {status?.phase === 'ready' && welcome && <div className="desktop-model-intro"><strong>接下来配置模型</strong><p>可在“模型与服务商”选择服务商和模型。API Key 使用对应的环境变量；也可以稍后配置，先进入 Pulse。</p></div>}
     {window.pulseDesktop && <Button loading={diagnosing} onClick={() => void showDiagnostics()}>查看启动诊断</Button>}
     {diagnostics && <details open><summary>本地启动诊断 · {diagnostics.directory}</summary><pre style={{ maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{diagnostics.text}</pre></details>}
-    <div className="desktop-setup-actions"><Button disabled={busy || preparing} onClick={() => void action('repair')}>检查并修复</Button><Button disabled={busy || preparing} onClick={() => void action('data-directory')}>选择数据目录</Button>{status?.service?.outdated && <Button disabled={busy || preparing} onClick={() => void action('restart-service')}>应用后台更新</Button>}{status?.phase === 'ready' && (welcome ? <><Button disabled={busy} onClick={() => void action('complete', onContinue)}>稍后配置，进入 Pulse</Button><Button type="primary" disabled={busy} onClick={() => void action('complete', onConfigureModels)}>配置模型</Button></> : <Button type="primary" disabled={busy} onClick={onConfigureModels}>模型设置</Button>)}</div>
+    <div data-setting="repair" className="desktop-setup-actions"><Button disabled={busy || preparing} onClick={() => void action('repair')}>检查并修复</Button><Button disabled={busy || preparing} onClick={() => void action('data-directory')}>选择数据目录</Button>{status?.service?.outdated && <Button disabled={busy || preparing} onClick={() => void action('restart-service')}>应用后台更新</Button>}{status?.phase === 'ready' && (welcome ? <><Button disabled={busy} onClick={() => void action('complete', onContinue)}>稍后配置，进入 Pulse</Button><Button type="primary" disabled={busy} onClick={() => void action('complete', onConfigureModels)}>配置模型</Button></> : <Button type="primary" disabled={busy} onClick={onConfigureModels}>模型设置</Button>)}</div>
   </section>
 }
 export function DesktopSetupBoundary({ children }: { children: ReactNode }) {

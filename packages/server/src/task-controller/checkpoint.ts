@@ -63,6 +63,7 @@ export interface Checkpoint {
   evidence: Record<string, JsonValue[]>
   stageFileHashes?: Record<string, Record<string, string>>
   facts?: Array<{ stageId: string; sourceRef: string; tool: string; result: JsonValue }>
+  originScope?: string
   continuationVersion?: 2
   completedCommands?: Array<{ stageId: string; sourceRef: string; command: string; args: string[]; cwd: string; scriptHashes: Record<string, string>; exitCode: 0 }>
 }
@@ -76,7 +77,10 @@ async function fileHash(root: string, path: string): Promise<string | undefined>
     return await boundedHash(target)
   } catch { return undefined }
 }
-export async function createCheckpoint(runtime: Pick<PulseRuntime, 'state'>, root: string, runId: string, global: JsonValue, prior?: Checkpoint, options?: { continuationCommands: true }): Promise<Checkpoint | undefined> {
+export async function checkpointScope(root: string, conversationId: string, sourceRunId: string) {
+  return digest(JSON.stringify([await realpath(root), conversationId, sourceRunId]))
+}
+export async function createCheckpoint(runtime: Pick<PulseRuntime, 'state'>, root: string, runId: string, global: JsonValue, prior?: Checkpoint, options?: { continuationCommands: true; conversationId?: string }): Promise<Checkpoint | undefined> {
   const controller = controllerFromGlobal(global); const objective = object(object(global).taskRecord).objective
   if (!controller || typeof objective !== 'string') return undefined
   const inherited = prior ? await validateCheckpoint(root, prior, objective) : undefined
@@ -138,7 +142,7 @@ export async function createCheckpoint(runtime: Pick<PulseRuntime, 'state'>, roo
     const command = { stageId, sourceRef: ref, command: args.command as string, args: args.args as string[], cwd: typeof args.cwd === 'string' ? args.cwd : '.', scriptHashes, exitCode: 0 as const }
     if (completedCommands.length < 16 && Buffer.byteLength(JSON.stringify([...completedCommands, command])) <= 12000) completedCommands.push(command)
   }
-  return { schemaVersion: 1, sourceRunId: runId, objective, controller, stamp, fileHashes, stageFileHashes, reusableIds, evidence, facts, ...(options?.continuationCommands ? { continuationVersion: 2 as const, completedCommands } : {}) }
+  return { ...(options?.conversationId ? { originScope: await checkpointScope(root,options.conversationId,runId) } : {}), schemaVersion: 1, sourceRunId: runId, objective, controller, stamp, fileHashes, stageFileHashes, reusableIds, evidence, facts, ...(options?.continuationCommands ? { continuationVersion: 2 as const, completedCommands } : {}) }
 }
 export function checkpointReceipt(checkpoint: Checkpoint) {
   const stages: Array<{ id: string; goal: string; check: string; note: string; evidence: string }> = []
