@@ -2,7 +2,7 @@ import { readConversationFixture } from './conversation-fixtures.js'
 import { describe, expect, it } from 'vitest'
 import { ScenarioProcesses, type ScenarioProcessResult } from './cli-scenario-process.js'
 import { mkdtempSync } from 'node:fs'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -73,23 +73,19 @@ function createFixture() {
   }
 function runCli(
   args: string[],
-  options?: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; timeout?: number; interruptAfterMs?: number }
+  options?: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; timeout?: number; interruptProbe?: string }
 ): Promise<ScenarioProcessResult> {
   if (disposed) return Promise.reject(new Error('CLI_SCENARIO_DISPOSED'))
   invocationCount++
   const configHome = mkdtempSync(join(tmpdir(), 'pulse-e2e-config-'))
   temporaryDirectories.push(configHome)
-  let interrupt: ReturnType<typeof setTimeout> | undefined
-  return processes.run(process.execPath, [cliBinPath, ...args], {
+  const preload = options?.interruptProbe ? ['--require', options.interruptProbe] : []
+  return processes.run(process.execPath, [...preload, cliBinPath, ...args], {
     cwd: options?.cwd ?? process.cwd(),
     env: { ...process.env, PULSE_HOME: configHome, PULSE_JARVIS_ENABLED: '0', ...(options?.env ?? {}) },
     input: options?.input,
     timeoutMs: options?.timeout ?? childBudget(),
-    onSpawn: child => {
-      if (options?.interruptAfterMs !== undefined) interrupt = setTimeout(() => child.kill('SIGINT'), options.interruptAfterMs)
-    },
     onClose: result => {
-      clearTimeout(interrupt)
       console.info('[cli:phase] ' + JSON.stringify({ command: args[0], ...result, stdout: undefined, stderr: undefined }))
     },
   })
@@ -345,22 +341,39 @@ describe('AI CLI scenarios end-to-end tests', () => {
     const directory = await createDirectory('pulse-e2e-signals-')
     const dataDir = join(directory, 'data')
 
-    // Start a run with a long shell task and send SIGINT to cancel
+    // Wait for the actual sandboxed command, not a delay from process spawn.
+    // On Windows child.kill('SIGINT') forcibly terminates Node and skips its
+    // cleanup handlers. Exercise the installed listener there; POSIX uses
+    // a real signal. This preload is confined to the CLI test process.
+    await writeFile(join(directory, 'long.cjs'), [
+      "require('node:fs').writeFileSync('started', String(process.pid))",
+      "setTimeout(() => require('node:fs').writeFileSync('finished', 'late'), 15000)",
+    ].join('\n'))
+    const probe = join(directory, 'interrupt.cjs')
+    await writeFile(probe, [
+      "const fs = require('node:fs')",
+      "const timer = setInterval(() => {",
+      "  if (!fs.existsSync('started')) return",
+      "  clearInterval(timer)",
+      "  if (process.platform === 'win32') process.emit('SIGINT')",
+      "  else process.kill(process.pid, 'SIGINT')",
+      "}, 25).unref()",
+    ].join('\n'))
     const closeResult = await runCli([
-      'run',
-      'Long running task',
-      '--data-dir',
-      dataDir,
-      '--cwd',
-      directory,
-      '--auto-approve',
-      '--mock-tool-calls',
-      JSON.stringify([{ name: 'shell.exec', input: { argv: ['node', '-e', 'setTimeout(()=>{}, 4000)'] } }]),
-    ], { cwd: directory, interruptAfterMs: 600 })
-
-    // Cancellation should result in code 3 or 130, or SIGINT signal
-    const isCancelled = closeResult.code === 3 || closeResult.code === 130 || closeResult.signal === 'SIGINT'
-    expect(isCancelled).toBe(true)
+      'run', 'Long running task', '--data-dir', dataDir, '--cwd', directory,
+      '--format', 'jsonl', '--auto-approve', '--mock-tool-calls',
+      JSON.stringify([{ name: 'shell.exec', input: { command: 'node', args: ['long.cjs'] } }]),
+    ], { cwd: directory, interruptProbe: probe })
+    expect(closeResult, closeResult.stderr).toMatchObject({ code: 3, signal: null })
+    const events = closeResult.stdout.trim().split('\n').map(line => JSON.parse(line))
+    expect(events).toContainEqual(expect.objectContaining({ type: 'fact', data: 'USER_INTERRUPT' }))
+    expect(events.filter(event => event.type === 'result')).toMatchObject([
+      { status: 'cancelled', taskOutcome: { status: 'cancelled' } },
+    ])
+    const workerPid = Number(await readFile(join(directory, 'started'), 'utf8'))
+    expect(Number.isSafeInteger(workerPid) && workerPid > 0).toBe(true)
+    expect(() => process.kill(workerPid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
+    await expect(readFile(join(directory, 'finished'))).rejects.toMatchObject({ code: 'ENOENT' })
     expect(invocations()).toBe(1)
   }, scenarioBudget(1))
 

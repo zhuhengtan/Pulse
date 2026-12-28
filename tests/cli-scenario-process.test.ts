@@ -11,6 +11,14 @@ it('collects real child output and clears ownership before resolving', async () 
   expect(processes.activeCount).toBe(0)
 })
 
+it('observes native child termination separately from graceful CLI cancellation', async () => {
+  const result = await processes.run(process.execPath, ['-e', 'process.stdout.write("ready");setInterval(()=>{},1000)'], {
+    timeoutMs: 5_000,
+    onSpawn: child => { child.stdout.once('data', () => child.kill('SIGINT')) },
+  })
+  expect(result).toMatchObject({ signal: 'SIGINT', code: null, stdout: 'ready' })
+})
+
 it('rejects a deadline and reaps a child even if it ignores SIGTERM', async () => {
   let closed: ScenarioProcessResult | undefined
   const pending = processes.run(process.execPath, ['-e', 'process.on("SIGTERM",()=>{});process.stdout.write("ready");setInterval(()=>{},1000)'], {

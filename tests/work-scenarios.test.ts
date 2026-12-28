@@ -12,9 +12,18 @@ import { promisify } from 'node:util'
 import { afterEach, expect, it, vi } from 'vitest'
 import { acceptanceCriteriaFromObjective } from '../packages/server/src/task.js'
 import { gradeFiles, promptFor, scenarios, seed } from '../scripts/eval/work-scenarios.js'
-import { gradeAnswer, gradeTrace, runScenario } from './helpers/work-scenarios.js'
+import { gradeAnswer, gradeTrace, runScenario as runHostScenario } from './helpers/work-scenarios.js'
 import { currentRequestText, suppliedRequestResults } from './helpers/provider-request.js'
 
+// Vitest's outer timeout does not stop an in-flight Host. Keep the mock
+// installed and the fixture intact until runScenario's host.close() settles.
+const pending = new Set<ReturnType<typeof runHostScenario>>()
+async function runScenario(...args: Parameters<typeof runHostScenario>) {
+  const promise = runHostScenario(...args)
+  pending.add(promise)
+  try { return await promise }
+  finally { pending.delete(promise) }
+}
 const owned: string[] = []
 async function fresh() {
   const root = await mkdtemp(join(tmpdir(), 'pulse-work-check-'))
@@ -22,6 +31,7 @@ async function fresh() {
   return root
 }
 afterEach(async () => {
+  await Promise.allSettled([...pending])
   vi.restoreAllMocks()
   for (const path of owned.splice(0)) await rm(path, { recursive: true, force: true })
 })
@@ -383,7 +393,9 @@ it.each([false,true])('retains verified repair history through final acceptance 
     runToolAttempts:{'fs.apply_patch':1,'shell.exec':2,'fs.glob':1},otherToolAttempts:0,
     repairs:[{baseline:{passed:3,total:6},rerun:{passed:6,total:6},writes:[expect.stringMatching(/^result-/)]}],
   })
-},30_000)
+// Two native node --test launches under Windows sandbox setup, plus the
+// edit, readbacks and both reviews. Inherit the normal Windows Host budget.
+}, process.platform === 'win32' ? undefined : 30_000)
 
 it('rejects contradictory schedule claims and duplicate decisions in the release answer',()=>{
   const s=scenario('release'), answer='余额为 63，可以发布。'
