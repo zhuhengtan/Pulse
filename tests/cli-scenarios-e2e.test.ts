@@ -1,7 +1,7 @@
 import { readConversationFixture } from './conversation-fixtures.js'
 import { describe, expect, it } from 'vitest'
-import { ScenarioProcesses, type ScenarioProcessResult } from './cli-scenario-process.js'
-import { mkdtempSync } from 'node:fs'
+import { linuxScenarioWorker, ScenarioProcesses, type ScenarioProcessIdentity, type ScenarioProcessResult } from './cli-scenario-process.js'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -73,7 +73,7 @@ function createFixture() {
   }
 function runCli(
   args: string[],
-  options?: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; timeout?: number; interruptProbe?: string }
+  options?: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; timeout?: number; interruptProbe?: string; onDescendants?: (rows: ScenarioProcessIdentity[]) => void }
 ): Promise<ScenarioProcessResult> {
   if (disposed) return Promise.reject(new Error('CLI_SCENARIO_DISPOSED'))
   invocationCount++
@@ -85,6 +85,7 @@ function runCli(
     env: { ...process.env, PULSE_HOME: configHome, PULSE_JARVIS_ENABLED: '0', ...(options?.env ?? {}) },
     input: options?.input,
     timeoutMs: options?.timeout ?? childBudget(),
+    onDescendants: options?.onDescendants,
     onClose: result => {
       console.info('[cli:phase] ' + JSON.stringify({ command: args[0], ...result, stdout: undefined, stderr: undefined }))
     },
@@ -350,10 +351,19 @@ describe('AI CLI scenarios end-to-end tests', () => {
       "setTimeout(() => require('node:fs').writeFileSync('finished', 'late'), 15000)",
     ].join('\n'))
     const probe = join(directory, 'interrupt.cjs')
+    let hostWorker: ScenarioProcessIdentity | undefined
+    const started = join(directory, 'started')
+    const captureWorker = (rows: ScenarioProcessIdentity[]) => {
+      if (process.platform !== 'linux' || hostWorker || !existsSync(started)) return
+      const pid = Number(readFileSync(started, 'utf8'))
+      if (!Number.isSafeInteger(pid) || pid <= 0) return
+      hostWorker = linuxScenarioWorker(rows, pid)
+      if (hostWorker) writeFileSync(join(directory, 'observed'), 'ready')
+    }
     await writeFile(probe, [
       "const fs = require('node:fs')",
       "const timer = setInterval(() => {",
-      "  if (!fs.existsSync('started')) return",
+      "  if (!fs.existsSync(process.platform === 'linux' ? 'observed' : 'started')) return",
       "  clearInterval(timer)",
       "  if (process.platform === 'win32') process.emit('SIGINT')",
       "  else process.kill(process.pid, 'SIGINT')",
@@ -363,7 +373,7 @@ describe('AI CLI scenarios end-to-end tests', () => {
       'run', 'Long running task', '--data-dir', dataDir, '--cwd', directory,
       '--format', 'jsonl', '--auto-approve', '--mock-tool-calls',
       JSON.stringify([{ name: 'shell.exec', input: { command: 'node', args: ['long.cjs'] } }]),
-    ], { cwd: directory, interruptProbe: probe })
+    ], { cwd: directory, interruptProbe: probe, onDescendants: captureWorker })
     expect(closeResult, closeResult.stderr).toMatchObject({ code: 3, signal: null })
     const events = closeResult.stdout.trim().split('\n').map(line => JSON.parse(line))
     expect(events).toContainEqual(expect.objectContaining({ type: 'fact', data: 'USER_INTERRUPT' }))
@@ -372,7 +382,13 @@ describe('AI CLI scenarios end-to-end tests', () => {
     ])
     const workerPid = Number(await readFile(join(directory, 'started'), 'utf8'))
     expect(Number.isSafeInteger(workerPid) && workerPid > 0).toBe(true)
-    expect(() => process.kill(workerPid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
+    // ScenarioProcesses also checks the captured host birth identity on exit.
+    if (process.platform === 'linux') expect(hostWorker).toBeDefined()
+    const hostPid = process.platform === 'linux' ? hostWorker!.pid : workerPid
+    await expect.poll(() => {
+      try { process.kill(hostPid, 0); return 'live' }
+      catch (error) { return (error as NodeJS.ErrnoException).code }
+    }, { timeout: 1000, interval: 25 }).toBe('ESRCH')
     await expect(readFile(join(directory, 'finished'))).rejects.toMatchObject({ code: 'ENOENT' })
     expect(invocations()).toBe(1)
   }, scenarioBudget(1))

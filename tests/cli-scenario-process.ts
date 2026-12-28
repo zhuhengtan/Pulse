@@ -16,6 +16,27 @@ export function sameScenarioProcess(a: ScenarioProcessIdentity, b: ScenarioProce
   return b !== undefined && a.birth !== '' && a.pid === b.pid && a.birth === b.birth
 }
 
+// A sandbox PID is local to its PID namespace. Only resolve it against
+// already-owned live descendants while the worker is waiting for SIGINT.
+export function linuxScenarioWorker(rows: ScenarioProcessIdentity[], innerPid: number,
+  read = (path: string) => readFileSync(path, 'utf8')): ScenarioProcessIdentity | undefined {
+  const matches = rows.filter(row => {
+    if (row.zombie || !row.birth) return false
+    try {
+      const status = read(`/proc/${row.pid}/status`)
+      const ids = status.split('\n').find(line => line.startsWith('NSpid:'))?.trim().split(/\s+/).slice(1)
+      if (!ids || Number(ids[0]) !== row.pid || Number(ids.at(-1)) !== innerPid) return false
+      const argv = read(`/proc/${row.pid}/cmdline`).split('\0')
+      return argv.length === 3 && argv[1] === 'long.cjs' && argv[2] === ''
+    } catch (error) {
+      if (['ENOENT', 'ESRCH'].includes((error as NodeJS.ErrnoException).code ?? '')) return false
+      throw error
+    }
+  })
+  if (matches.length > 1) throw Error('CLI_WORKER_IDENTITY_AMBIGUOUS')
+  return matches[0]
+}
+
 // Use native birth identities, not ps lstart (only second precision). Absolute
 // system-tool paths deliberately do not inherit the CLI fixture's pruned PATH.
 export function scenarioProcessSnapshot(): ScenarioProcessIdentity[] {
@@ -104,6 +125,7 @@ export class ScenarioProcesses {
     input?: string | undefined
     timeoutMs: number
     killGraceMs?: number
+    onDescendants?: ((rows: ScenarioProcessIdentity[]) => void) | undefined
     onSpawn?: (child: ChildProcessWithoutNullStreams) => void
     onClose?: (result: ScenarioProcessResult) => void
   }): Promise<ScenarioProcessResult> {
@@ -154,6 +176,10 @@ export class ScenarioProcesses {
             owned.set(row.pid, row); changed = true
           }
         }
+      }
+      if (!exited && !failure && options.onDescendants) {
+        options.onDescendants([...owned.values()].filter(row => row.pid !== child.pid
+          && sameScenarioProcess(row, current.get(row.pid)) && !current.get(row.pid)!.zombie))
       }
       return current
     }
@@ -230,8 +256,12 @@ export class ScenarioProcesses {
     this.disposed = true
     const pending = [...this.active]
     for (const child of pending) child.stop('CLI_SCENARIO_CLEANUP')
-    await Promise.allSettled(pending.map(child => child.done))
-    if (this.active.size) throw Error('CLI_SCENARIO_CLEANUP_INCOMPLETE')
+    const results = await Promise.allSettled(pending.map(child => child.done))
+    if (this.active.size) {
+      const errors = results.flatMap((result, i) => result.status === 'rejected' && this.active.has(pending[i]!)
+        ? [String(result.reason).slice(0, 400)] : [])
+      throw Error('CLI_SCENARIO_CLEANUP_INCOMPLETE: ' + errors.join('; '))
+    }
   }
 
   get activeCount(): number { return this.active.size }

@@ -104,8 +104,12 @@ process.send({schemaVersion:1,type:'ready'});
     await delay(100)
     const releasedAt = Date.now()
     await writeFile(join(dir, `release-${conversations[0]!.id}`), '')
-    await expect.poll(forks).toBe(2)
-    await expect.poll(() => events.some(event => event.type === 'status' && event.data?.admission?.phase === 'running')).toBe(true)
+    // The first IPC settlement and process close must precede promotion.
+    // Do not charge both that teardown and a cold fork to a 1s matcher.
+    const transition = { timeout: 5_000, interval: 50 }
+    await expect.poll(async () => (await snapshot(first)).state, transition).toBe('succeeded')
+    await expect.poll(forks, transition).toBe(2)
+    await expect.poll(() => events.some(event => event.type === 'status' && event.data?.admission?.phase === 'running'), transition).toBe(true)
     const running = await snapshot(second)
     expect(running).toMatchObject({ state: 'running', admission: { phase: 'running' } })
     expect(running.admission!.startedAt!).toBeGreaterThanOrEqual(releasedAt)
@@ -115,14 +119,16 @@ process.send({schemaVersion:1,type:'ready'});
     expect(await send(1)).toBe(second)
     expect(await forks()).toBe(2)
     expect((await host.getConversationMessages(conversations[1]!.id)).filter(message => message.role === 'user')).toHaveLength(1)
-    const input = JSON.parse(await readFile(join(dir, `input-${conversations[1]!.id}.json`), 'utf8'))
+    const inputName = `input-${conversations[1]!.id}.json`
+    await expect.poll(() => readdir(dir), transition).toContain(inputName)
+    const input = JSON.parse(await readFile(join(dir, inputName), 'utf8'))
     expect(input).toMatchObject({ runId: second, userMessageRecorded: true })
     expect((await readdir(dir)).some(name => name === `input-${conversations[2]!.id}.json`)).toBe(false)
     await writeFile(join(dir, `release-${conversations[1]!.id}`), '')
-    await expect.poll(async () => (await snapshot(second)).state).toBe('succeeded')
+    await expect.poll(async () => (await snapshot(second)).state, transition).toBe('succeeded')
     await consuming
     expect(await forks()).toBe(2)
-    expect(host.taskAdmissionSnapshot()).toMatchObject({ occupied: 0, queued: 0 })
+    await expect.poll(() => host.taskAdmissionSnapshot(), transition).toMatchObject({ occupied: 0, queued: 0 })
   } finally {
     streamAbort.abort(); await consuming?.catch(() => undefined)
     for (const conversation of conversations) await writeFile(join(dir, `release-${conversation.id}`), '')

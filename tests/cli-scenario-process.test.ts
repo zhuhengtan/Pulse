@@ -1,8 +1,16 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import { ScenarioProcesses, type ScenarioProcessResult } from './cli-scenario-process.js'
+import { linuxScenarioWorker, ScenarioProcesses, type ScenarioProcessResult } from './cli-scenario-process.js'
 
 let processes = new ScenarioProcesses()
-afterEach(async () => { await processes.dispose(); expect(processes.activeCount).toBe(0); processes = new ScenarioProcesses() })
+afterEach(async () => {
+  const owner = processes
+  processes = new ScenarioProcesses()
+  await owner.dispose()
+  expect(owner.activeCount).toBe(0)
+})
 
 it('collects real child output and clears ownership before resolving', async () => {
   const result = await processes.run(process.execPath, ['-e', 'process.stdout.write("ready");process.stderr.write("diagnostic")'], { timeoutMs: 5_000 })
@@ -45,20 +53,31 @@ it('reports a spawn error without retaining ownership', async () => {
 })
 
 // The PID comes from the real fixture, not activeCount or a mocked kill call.
-function grandchildFixture(detached: boolean, earlyExit = false): string {
+function grandchildFixture(detached: boolean, release?: string): string {
   const leaf = 'process.on("SIGTERM",()=>{});setInterval(()=>{},1000)'
   const middle = `const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e',${JSON.stringify(leaf)}],{detached:${detached},stdio:'ignore'});console.log('leaf:'+c.pid);setInterval(()=>{},1000)`
-  return `const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e',${JSON.stringify(middle)}],{stdio:['ignore','pipe','pipe']});c.stdout.pipe(process.stdout);setInterval(()=>{},1000);${earlyExit ? 'setTimeout(()=>process.exit(0),700)' : ''}`
+  return `const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e',${JSON.stringify(middle)}],{stdio:['ignore','pipe','pipe']});c.stdout.pipe(process.stdout);setInterval(()=>{},1000);${release ? `setInterval(()=>{if(require('node:fs').existsSync(${JSON.stringify(release)}))process.exit(0)},10)` : ''}`
 }
 
-async function startFixture(script: string, timeoutMs = 5_000) {
+async function startFixture(script: string, release?: string) {
+  let reportedPid: number | undefined
   let resolvePid!: (pid: number) => void
   const pidReady = new Promise<number>(resolve => { resolvePid = resolve })
   const pending = processes.run(process.execPath, ['-e', script], {
-    timeoutMs, killGraceMs: 150,
+    timeoutMs: 5_000, killGraceMs: 150,
+    onDescendants: rows => {
+      if (release && rows.some(row => row.pid === reportedPid)) {
+        writeFileSync(release, 'observed')
+        reportedPid = undefined
+      }
+    },
     onSpawn: child => {
       let output = ''
-      child.stdout.on('data', chunk => { output += String(chunk); const match = /leaf:(\d+)/.exec(output); if (match) resolvePid(Number(match[1])) })
+      child.stdout.on('data', chunk => {
+        output += String(chunk)
+        const match = /leaf:(\d+)\r?\n/.exec(output)
+        if (match) { reportedPid = Number(match[1]); resolvePid(reportedPid) }
+      })
     },
   })
   // If launch fails, fail promptly instead of waiting for an absent handshake.
@@ -84,9 +103,15 @@ for (const detached of [false, true]) {
 }
 
 it('retains observed detached descendants after their leader exits', async () => {
-  const { pid, pending } = await startFixture(grandchildFixture(true, true))
-  await expect(pending).rejects.toThrow('CLI_DESCENDANTS_REMAINED')
-  await expectGone(pid)
+  // A Windows CIM snapshot can outlast a fixed 700ms parent lifetime.
+  // Require the exact reported leaf to be observed before its leader exits.
+  const dir = mkdtempSync(join(tmpdir(), 'pulse-cli-leader-'))
+  try {
+    const release = join(dir, 'release')
+    const { pid, pending } = await startFixture(grandchildFixture(true, release), release)
+    await expect(pending).rejects.toThrow(/^CLI_DESCENDANTS_REMAINED; elapsed=.*; code=0;/)
+    await expectGone(pid)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 }, 15_000)
 
 it.skipIf(process.platform === 'win32')('collects a late detached child created by a TERM handler', async () => {
@@ -146,4 +171,16 @@ it('keeps cleanup failed when a real owned PID becomes unreadable', async () => 
   // Discovery failed, but the known root handle still gets emergency cleanup.
   await new Promise(resolve => setTimeout(resolve, 100))
   await expectGone(pid)
+})
+
+it('resolves a sandbox PID only to a unique, matching host worker before cancellation', () => {
+  const row = { pid: 123, ppid: 10, birth: '42', zombie: false }
+  const read = (path: string) => path.endsWith('/status')
+    ? `Name:\tnode\nNSpid:\t${path.split('/')[2]}\t2\n` : 'node\0long.cjs\0'
+  expect(linuxScenarioWorker([row], 2, read)).toEqual(row)
+  expect(linuxScenarioWorker([row], 123, read)).toBeUndefined()
+  expect(linuxScenarioWorker([{ ...row, zombie: true }], 2, read)).toBeUndefined()
+  expect(linuxScenarioWorker([row], 2, path => read(path).replace('long.cjs', 'other.cjs'))).toBeUndefined()
+  expect(() => linuxScenarioWorker([row, { ...row, pid: 456 }], 2, read)).toThrow('AMBIGUOUS')
+  expect(() => linuxScenarioWorker([row], 2, () => { throw Object.assign(Error('denied'), { code: 'EPERM' }) })).toThrow('denied')
 })
